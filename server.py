@@ -938,7 +938,7 @@ button.go:active{transform:translateY(0)}
 <button class="go" onclick="login()">登 录</button>
 <div class="dots" id="dots"></div>
 </div>
-<div class="foot">Speedo Panel v1.0.3 · 作者 Speedo</div>
+<div class="foot">Speedo Panel v1.0.4 · 作者 Speedo</div>
 <script>
 const bgs=[...document.querySelectorAll('.bg')],dotsEl=document.getElementById('dots');
 let cur=0,timer;
@@ -1378,7 +1378,7 @@ body.single-host .mock-poster .poster,.mock-poster .poster{flex:none;width:auto;
   <button data-page="backup" data-tip="备份" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg><span>备份</span></button>
   <button data-page="styles" data-tip="风格" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg><span>风格</span></button>
   <button data-page="about" data-tip="设置"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span>设置</span></button>
-  <div class="side-foot"><span class="side-ver">v1.0.3</span></div>
+  <div class="side-foot"><span class="side-ver">v1.0.4</span></div>
   <button data-tip="退出登录" class="nav-extra" onclick="logout()"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span>退出登录</span></button>
 </nav>
 <main><div class="wrap">
@@ -1936,7 +1936,7 @@ function renderAbout(){
     ['minimal','极简排版','黑白粗线大数字，信息密度最高'],
     ['classic','经典卡片','最初的卡片列表']];
   return `<div class="panel">
-    <div class="row"><span class="k">面板版本</span><span class="ver">v1.0.3</span></div>
+    <div class="row"><span class="k">面板版本</span><span class="ver">v1.0.4</span></div>
     <div class="row"><span class="k">${ic('users',15)} 作者</span><b>Speedo</b></div>
     <div class="row"><span class="k">${ic('hammer',15)} 构建日期</span><b>2026-12-14</b></div>
     <div class="row"><span class="k">${ic('disk',15)} 容器备份</span><button class="btn" style="flex:none;padding:6px 16px" onclick="gotoPage('backup')">备份管理</button></div>
@@ -1945,9 +1945,9 @@ function renderAbout(){
   <section class="host"><div class="host-head"><h2>${ic('user')} 账号管理</h2>
     <span class="host-meta">改完需要用新账号重新登录</span></div>
   <div class="panel" style="margin-top:0">
-    <div class="row"><span class="k">当前密码</span><input id="acc-cur" type="password" placeholder="必填，确认是你本人" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:8px 12px;font-size:14px;width:190px"></div>
-    <div class="row"><span class="k">新用户名</span><input id="acc-user" placeholder="不改就留空" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:8px 12px;font-size:14px;width:190px"></div>
-    <div class="row"><span class="k">新密码</span><input id="acc-new" type="password" placeholder="不改就留空，至少 8 位" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:8px 12px;font-size:14px;width:190px"></div>
+    <div class="row"><span class="k">当前密码</span><input id="acc-cur" type="password" autocomplete="current-password" placeholder="必填，确认是你本人" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:8px 12px;font-size:14px;width:190px"></div>
+    <div class="row"><span class="k">新用户名</span><input id="acc-user" autocomplete="username" placeholder="不改就留空" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:8px 12px;font-size:14px;width:190px"></div>
+    <div class="row"><span class="k">新密码</span><input id="acc-new" type="password" autocomplete="new-password" placeholder="不改就留空，至少 8 位" style="background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:9px;padding:8px 12px;font-size:14px;width:190px"></div>
     <div class="row"><span class="k"></span><button class="btn main" style="flex:none;padding:8px 26px" onclick="changeAccount()">保存账号</button></div>
   </div></section>
   <section class="host"><div class="host-head"><h2>${ic('lock')} 禁止更新名单</h2>
@@ -2132,8 +2132,9 @@ async function changeAccount(){
     newPassword:document.getElementById('acc-new').value};
   if(!body.currentPassword){toast('先填当前密码');return}
   if(!body.newUsername&&!body.newPassword){toast('新用户名和新密码至少填一个');return}
+  if(body.newPassword&&body.newPassword===body.currentPassword){toast('新密码和当前密码一样，换一个再提交');return}
   const r=await fetch('/api/account',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-  const d=await r.json();toast(d.msg);
+  const d=await r.json();toast(d.ok?(body.newPassword?'密码已更新，请用新密码重新登录':'用户名已更新，请重新登录'):d.msg);
   if(d.ok)setTimeout(logout,900);
 }
 async function pruneImages(host){
@@ -2876,7 +2877,7 @@ class Handler(BaseHTTPRequestHandler):
             svg, token = make_captcha()
             return self.send_body(json.dumps({"svg": svg, "token": token}))
         if u.path == "/health":
-            return self.send_body('{"ok":true,"version":"1.0.3","build":"2026-12-14"}')
+            return self.send_body('{"ok":true,"version":"1.0.4","build":"2026-12-14"}')
         if u.path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
             return self.send_body(base64.b64decode(APPLE_TOUCH_ICON), "image/png",
                                   headers={"Cache-Control": "public, max-age=86400"})
