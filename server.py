@@ -546,7 +546,13 @@ def collect(host_id):
     timeout = 20
     try:
         cmds = {
-            "ps": ["docker", "ps", "-a", "--format", "{{json .}}"],
+            # Explicit fields only: {{json .}} includes Size, which makes
+            # the daemon stat every container's writable layer (33s on a
+            # 59-container HDD NAS) and blows the timeout. Size is unused.
+            "ps": ["docker", "ps", "-a", "--format",
+                   '{"Names":{{json .Names}},"Image":{{json .Image}},'
+                   '"State":{{json .State}},"Status":{{json .Status}},'
+                   '"Ports":{{json .Ports}}}'],
             "stats": ["docker", "stats", "--no-stream", "--format", "{{json .}}"],
         }
         outs = {}
@@ -596,6 +602,15 @@ def get_hosts(force=False):
     hosts = []
     for hid, name, meta in [("local", HOST_NAME, "")]:
         containers, err = results[hid]
+        if err and not containers:
+            # Query failed (e.g. slow NAS): keep the last known list
+            # instead of zeroing it, but surface the error.
+            with _lock:
+                old = (_cache["data"] or {}).get("hosts") or []
+            for oh in old:
+                if oh.get("id") == hid and oh.get("containers"):
+                    containers = oh["containers"]
+                    break
         running = sum(1 for c in containers if c["state"] == "running")
         hosts.append({"id": hid, "name": name, "meta": meta,
                       "online": err is None, "error": err,
@@ -824,7 +839,7 @@ button.go:active{transform:translateY(0)}
 <button class="go" onclick="login()">登 录</button>
 <div class="dots" id="dots"></div>
 </div>
-<div class="foot">Speedo Panel v1.0.0 · 作者 Speedo</div>
+<div class="foot">Speedo Panel v1.0.1 · 作者 Speedo</div>
 <script>
 const bgs=[...document.querySelectorAll('.bg')],dotsEl=document.getElementById('dots');
 let cur=0,timer;
@@ -1250,6 +1265,7 @@ body.single-host .mock-poster .poster,.mock-poster .poster{flex:none;width:auto;
 }
 
 @media(max-width:760px){.mbrand #themeCycle svg{display:block;vertical-align:0;margin:0}}
+@media(max-width:760px){nav button.nav-extra{display:none}}
 </style></head><body>
 <nav>
   <div class="logo" onclick="toggleNav()" title="收起 / 展开侧边栏"><svg width="40" height="40" viewBox="0 0 48 48" aria-hidden="true"><defs><linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38e1c6"/><stop offset=".55" stop-color="#3aa0ff"/><stop offset="1" stop-color="#7b2ff7"/></linearGradient></defs><rect x="2" y="2" width="44" height="44" rx="12" fill="url(#lg)"/><g fill="#fff"><rect x="12" y="12" width="10" height="8" rx="2"/><rect x="24" y="12" width="10" height="8" rx="2" opacity=".7"/><rect x="12" y="22" width="10" height="8" rx="2" opacity=".7"/><rect x="24" y="22" width="10" height="8" rx="2"/></g><path d="M10 36h18l-3 4H13z" fill="#fff"/><path d="M30 36h8l-3 4h-5z" fill="#fff" opacity=".55"/></svg><div>Speedo Panel<small>容器管理面板</small></div><button id="themeCycle" onclick="cycleTheme()" aria-label="切换主题"></button></div>
@@ -1257,11 +1273,11 @@ body.single-host .mock-poster .poster,.mock-poster .poster{flex:none;width:auto;
   <button data-page="containers" data-tip="容器"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/></svg><span>容器</span></button>
   <button data-page="images" data-tip="镜像"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="2"/></svg><span>镜像</span></button>
   <button data-page="resources" data-tip="资源"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg><span>资源</span></button>
-  <button data-page="backup" data-tip="备份"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg><span>备份</span></button>
-  <button data-page="styles" data-tip="风格"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg><span>风格</span></button>
-  <button data-page="about" data-tip="关于"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span>关于</span></button>
-  <div class="side-foot"><span class="side-ver">v1.0.0</span></div>
-  <button data-tip="退出登录" onclick="logout()"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span>退出登录</span></button>
+  <button data-page="backup" data-tip="备份" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg><span>备份</span></button>
+  <button data-page="styles" data-tip="风格" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg><span>风格</span></button>
+  <button data-page="about" data-tip="设置"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span>设置</span></button>
+  <div class="side-foot"><span class="side-ver">v1.0.1</span></div>
+  <button data-tip="退出登录" class="nav-extra" onclick="logout()"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span>退出登录</span></button>
 </nav>
 <main><div class="wrap">
   <div class="mbrand"><svg width="34" height="34" viewBox="0 0 48 48" aria-hidden="true"><defs><linearGradient id="lgm" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#38e1c6"/><stop offset=".55" stop-color="#3aa0ff"/><stop offset="1" stop-color="#7b2ff7"/></linearGradient></defs><rect x="2" y="2" width="44" height="44" rx="12" fill="url(#lgm)"/><g fill="#fff"><rect x="12" y="12" width="10" height="8" rx="2"/><rect x="24" y="12" width="10" height="8" rx="2" opacity=".7"/><rect x="12" y="22" width="10" height="8" rx="2" opacity=".7"/><rect x="24" y="22" width="10" height="8" rx="2"/></g><path d="M10 36h18l-3 4H13z" fill="#fff"/><path d="M30 36h8l-3 4h-5z" fill="#fff" opacity=".55"/></svg><div><b>Speedo Panel</b><small>容器管理面板</small></div></div>
@@ -1317,7 +1333,7 @@ async function saveBlacklist(){try{await fetch('/api/settings',{method:'POST',he
 async function toggleBlacklist(name){if(BLACKLIST.has(name)){BLACKLIST.delete(name);toast(name+' 已允许更新')}else{BLACKLIST.add(name);toast(name+' 已禁止更新')}await saveBlacklist();closeModal();render()}
 const UPDATING=new Map();
 const PINNED=[]; // release: overview shows top running containers
-const TITLES={overview:'概览',containers:'容器',images:'镜像',backup:'备份',resources:'资源',styles:'风格',about:'关于'};
+const TITLES={overview:'概览',containers:'容器',images:'镜像',backup:'备份',resources:'资源',styles:'风格',about:'设置'};
 function gotoPage(p){
   if(!TITLES[p])p='overview';
   PAGE=p;
@@ -1818,9 +1834,12 @@ function renderAbout(){
     ['minimal','极简排版','黑白粗线大数字，信息密度最高'],
     ['classic','经典卡片','最初的卡片列表']];
   return `<div class="panel">
-    <div class="row"><span class="k">面板版本</span><span class="ver">v1.0.0</span></div>
+    <div class="row"><span class="k">面板版本</span><span class="ver">v1.0.1</span></div>
     <div class="row"><span class="k">${ic('users',15)} 作者</span><b>Speedo</b></div>
-    <div class="row"><span class="k">${ic('hammer',15)} 构建日期</span><b>2026-12-14</b></div></div>
+    <div class="row"><span class="k">${ic('hammer',15)} 构建日期</span><b>2026-12-14</b></div>
+    <div class="row"><span class="k">${ic('disk',15)} 容器备份</span><button class="btn" style="flex:none;padding:6px 16px" onclick="gotoPage('backup')">备份管理</button></div>
+    <div class="row"><span class="k">${ic('star',15)} 界面风格</span><button class="btn" style="flex:none;padding:6px 16px" onclick="gotoPage('styles')">选择风格</button></div>
+    <div class="row"><span class="k">${ic('user',15)} 登录状态</span><button class="btn" style="flex:none;padding:6px 16px" onclick="logout()">退出登录</button></div></div>
   <section class="host"><div class="host-head"><h2>${ic('user')} 账号管理</h2>
     <span class="host-meta">改完需要用新账号重新登录</span></div>
   <div class="panel" style="margin-top:0">
@@ -2097,28 +2116,64 @@ PANEL_HOSTS = (("local", HOST_NAME),)
 def _panel_hosts():
     return PANEL_HOSTS
 
+# docker system df stats every image/volume on disk: ~30s+ on HDD NAS.
+# Never block a list on it. Refresh in background, serve stale cache,
+# and never run two df at once (daemon rejects concurrent disk usage).
+_df_lock = threading.Lock()
+_df_cache = {"img": (0, {}), "vol": (0, {})}  # kind -> (ts, value)
+_DF_TTL = 300
+
+def _df_refresh(kind):
+    ts, _ = _df_cache[kind]
+    if time.time() - ts < _DF_TTL:
+        return
+    if not _df_lock.acquire(blocking=False):
+        return
+    def work():
+        try:
+            if kind == "img":
+                rc, out, _ = _host_cmd("local",
+                    "docker system df --format '{{json .}}' 2>/dev/null", 180)
+                val = {}
+                for line in out.splitlines():
+                    try:
+                        dd = json.loads(line)
+                    except Exception:
+                        continue
+                    if dd.get("Type") == "Images":
+                        val = {"size": dd.get("Size", ""),
+                               "reclaimable": dd.get("Reclaimable", "")}
+                if val:
+                    _df_cache["img"] = (time.time(), val)
+            else:
+                rc, out, _ = _host_cmd("local",
+                    "docker system df -v --format '{{json .}}' 2>/dev/null", 180)
+                df = json.loads(out.strip() or "{}")
+                sizes = {v.get("Name", ""): v.get("Size", "")
+                         for v in df.get("Volumes") or []}
+                if sizes:
+                    _df_cache["vol"] = (time.time(), sizes)
+        except Exception:
+            pass
+        finally:
+            _df_lock.release()
+    threading.Thread(target=work, daemon=True).start()
+
 def get_volumes():
+    _df_refresh("vol")
+    sizes = _df_cache["vol"][1]
     cmd = ("docker volume ls --format '{{json .}}'; echo __DANG__; "
-           "docker volume ls -f dangling=true -q; echo __DF__; "
-           "docker system df -v --format '{{json .}}' 2>/dev/null; echo __USED__; "
+           "docker volume ls -f dangling=true -q; echo __USED__; "
            "docker inspect $(docker ps -aq) --format '{{.Name}}|{{range .Mounts}}{{.Name}},{{end}}' 2>/dev/null")
     results = {}
     def fetch(hid, name):
         try:
-            rc, out, err = _host_cmd(hid, cmd, 60)
+            rc, out, err = _host_cmd(hid, cmd, 30)
             if rc != 0:
                 raise RuntimeError(err.strip()[-200:] or "docker volume ls failed")
             vol_part, rest = out.split("__DANG__", 1)
-            dang_part, rest2 = rest.split("__DF__", 1)
-            df_part, used_part = rest2.split("__USED__", 1) if "__USED__" in rest2 else (rest2, "")
+            dang_part, used_part = rest.split("__USED__", 1) if "__USED__" in rest else (rest, "")
             dangling = set(dang_part.split())
-            sizes = {}
-            try:
-                df = json.loads(df_part.strip() or "{}")
-                for v in df.get("Volumes") or []:
-                    sizes[v.get("Name", "")] = v.get("Size", "")
-            except Exception:
-                pass
             used_by = {}
             for line in used_part.splitlines():
                 if "|" not in line:
@@ -2301,10 +2356,11 @@ def get_images():
     return _fetch_images()
 
 def _fetch_images():
+    _df_refresh("img")
     cmd = ("docker images --format '{{json .}}'; echo __DANG__; "
            "docker images -f dangling=true -q; echo __USED__; "
-           "docker inspect $(docker ps -aq) --format '{{.Image}}' 2>/dev/null; echo __DF__; "
-           "docker system df --format '{{json .}}' 2>/dev/null; echo __DISK__; df -kP / | tail -1")
+           "docker inspect $(docker ps -aq) --format '{{.Image}}' 2>/dev/null; "
+           "echo __DISK__; df -kP / | tail -1")
     results = {}
     def fetch(hid, name):
         try:
@@ -2313,17 +2369,8 @@ def _fetch_images():
                 raise RuntimeError(err.strip()[-200:] or "docker images failed")
             img_part, rest = out.split("__DANG__", 1)
             dang_part, rest2 = rest.split("__USED__", 1)
-            used_part, rest3 = rest2.split("__DF__", 1) if "__DF__" in rest2 else (rest2, "")
-            df_part, disk_part = rest3.split("__DISK__", 1) if "__DISK__" in rest3 else (rest3, "")
-            img_df = {}
-            for line in df_part.splitlines():
-                try:
-                    dd = json.loads(line)
-                    if dd.get("Type") == "Images":
-                        img_df = {"size": dd.get("Size", ""),
-                                  "reclaimable": dd.get("Reclaimable", "")}
-                except Exception:
-                    pass
+            used_part, disk_part = rest2.split("__DISK__", 1) if "__DISK__" in rest2 else (rest2, "")
+            img_df = _df_cache["img"][1]
             disk = {}
             parts = disk_part.split()
             if len(parts) >= 5:
@@ -2364,6 +2411,9 @@ def _fetch_images():
                for hid, name in (("local", HOST_NAME),)]
     for t in threads: t.start()
     for t in threads: t.join()
+    if results["local"].get("error") and _img_cache["data"]:
+        # Keep the last good list instead of zeroing it on failure.
+        return _img_cache["data"]
     data = {"hosts": [results["local"]], "ts": int(time.time())}
     _img_cache.update(ts=time.time(), data=data)
     return data
@@ -2714,7 +2764,7 @@ class Handler(BaseHTTPRequestHandler):
             svg, token = make_captcha()
             return self.send_body(json.dumps({"svg": svg, "token": token}))
         if u.path == "/health":
-            return self.send_body('{"ok":true,"version":"1.0.0","build":"2026-12-14"}')
+            return self.send_body('{"ok":true,"version":"1.0.1","build":"2026-12-14"}')
         if not valid_session(self.headers.get("Cookie"), self.headers.get("Host")):
             if u.path == "/":
                 return self.send_body(LOGIN_HTML, "text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
