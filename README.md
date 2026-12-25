@@ -161,3 +161,7 @@ docker compose up -d --build
 单文件 Python 标准库实现，无第三方依赖；镜像基于 Alpine，
 内含 docker-cli。更新检查结果缓存 3 小时，后台刷新；
 容器数据后台每 25 秒刷新，页面打开即显示缓存，不等待。
+
+## 更新日志
+
+见 [CHANGELOG.md](CHANGELOG.md)，或 GitHub Releases。
