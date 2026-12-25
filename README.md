@@ -145,10 +145,34 @@ docker compose up -d --build
 - 更新容器时服务会短暂中断（拉镜像期间不停机，重建时短暂停机）；
   重要服务建议在低峰期更新，或加入禁更名单手动处理。
 
-## 常见问题
+## 忘记密码怎么办
 
-**忘记密码？** 删除 `./data/settings.json` 里的 `auth` 字段后重启容器，
-会按环境变量重新生成管理员账号（禁更名单不受影响）。
+管理员账号保存在数据目录的 `settings.json` 里（容器内
+`/data/settings.json`，即 compose 挂载的 `./data` 目录）。
+环境变量 `PANEL_ADMIN_PASSWORD` 只在首次启动时生效，
+之后改环境变量不会重置密码。
+
+重置步骤（在 `docker-compose.yml` 所在目录执行）：
+
+1. 先把 compose 里的 `PANEL_ADMIN_PASSWORD` 改成你想要的新密码；
+   如果不设置这个变量，启动时会随机生成密码并写入
+   `./data/initial-password.txt`。
+2. 停容器、删账号文件、再启动：
+
+```bash
+docker compose down
+rm ./data/settings.json
+docker compose up -d
+```
+
+3. 用新密码登录（随机生成的看 `./data/initial-password.txt`）。
+
+注意：删除 `settings.json` 会同时清掉更新禁更名单（黑名单），
+需要重新添加；容器参数备份（`./data/backups/`）不受影响。
+`initial-password.txt` 是明文密码，登录后建议尽快在面板里改密码
+（改密后该文件会自动删除），或手动删除它。
+
+## 常见问题
 
 **某个容器一直显示「更新自查：未知」？** 本地构建的镜像没有仓库 digest，
 或镜像站查不到该仓库，面板不会瞎猜有更新；这类容器请手动更新。
