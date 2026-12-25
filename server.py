@@ -559,7 +559,21 @@ def collect(host_id):
         def fetch(key):
             try: outs[key] = run(cmds[key], timeout)
             except Exception as e: outs[key] = (1, "", str(e))
-        ts = [threading.Thread(target=fetch, args=(k,)) for k in cmds]
+        def fetch_stats():
+            # Old Docker (e.g. 20.10 on Synology) has no precpu sample on
+            # the first stats read, so CPUPerc approximates the average
+            # since container start and reads far too high for a container
+            # that was busy earlier. The daemon caches the first sample,
+            # so a second read ~1s later yields a true interval value.
+            # Works on cgroup v1/v2 alike, unlike reading cgroup files.
+            fetch("stats")
+            time.sleep(1)
+            first = outs.get("stats")
+            fetch("stats")
+            if outs["stats"][0] != 0 and first and first[0] == 0:
+                outs["stats"] = first
+        ts = [threading.Thread(target=fetch, args=("ps",)),
+              threading.Thread(target=fetch_stats)]
         for t in ts: t.start()
         for t in ts: t.join()
         rc, ps_out, ps_err = outs["ps"]
@@ -839,7 +853,7 @@ button.go:active{transform:translateY(0)}
 <button class="go" onclick="login()">登 录</button>
 <div class="dots" id="dots"></div>
 </div>
-<div class="foot">Speedo Panel v1.0.1 · 作者 Speedo</div>
+<div class="foot">Speedo Panel v1.0.2 · 作者 Speedo</div>
 <script>
 const bgs=[...document.querySelectorAll('.bg')],dotsEl=document.getElementById('dots');
 let cur=0,timer;
@@ -1276,7 +1290,7 @@ body.single-host .mock-poster .poster,.mock-poster .poster{flex:none;width:auto;
   <button data-page="backup" data-tip="备份" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg><span>备份</span></button>
   <button data-page="styles" data-tip="风格" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg><span>风格</span></button>
   <button data-page="about" data-tip="设置"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span>设置</span></button>
-  <div class="side-foot"><span class="side-ver">v1.0.1</span></div>
+  <div class="side-foot"><span class="side-ver">v1.0.2</span></div>
   <button data-tip="退出登录" class="nav-extra" onclick="logout()"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span>退出登录</span></button>
 </nav>
 <main><div class="wrap">
@@ -1490,7 +1504,7 @@ function metricCard(o){
   <div class="metric-grid">
    <div class="metric"><div class="mh">${ic('cpu',16)} CPU / 内存</div>
     <div class="big">${cpu==null?'—':cpu}<small> %</small></div>
-    <div class="sub2">CPU</div><div class="bar${barLvl(cpu||0)}"><i style="width:${cpu||0}%"></i></div>
+    <div class="sub2">CPU${o.iowait_pct>1?' · 等待磁盘 '+o.iowait_pct+'%':''}</div><div class="bar${barLvl(cpu||0)}"><i style="width:${cpu||0}%"></i></div>
     <div class="sub2">内存 ${esc(o.mem)}${mem!=null?' · '+mem+'%':''}</div>
     <div class="bar${barLvl(mem||0)}"><i style="width:${mem||0}%"></i></div></div>
    <div class="metric"><div class="mh">${ic('swap',16)} 实时流量<span class="hb"></span></div>
@@ -1834,7 +1848,7 @@ function renderAbout(){
     ['minimal','极简排版','黑白粗线大数字，信息密度最高'],
     ['classic','经典卡片','最初的卡片列表']];
   return `<div class="panel">
-    <div class="row"><span class="k">面板版本</span><span class="ver">v1.0.1</span></div>
+    <div class="row"><span class="k">面板版本</span><span class="ver">v1.0.2</span></div>
     <div class="row"><span class="k">${ic('users',15)} 作者</span><b>Speedo</b></div>
     <div class="row"><span class="k">${ic('hammer',15)} 构建日期</span><b>2026-12-14</b></div>
     <div class="row"><span class="k">${ic('disk',15)} 容器备份</span><button class="btn" style="flex:none;padding:6px 16px" onclick="gotoPage('backup')">备份管理</button></div>
@@ -2475,13 +2489,16 @@ def _get_overview_uncached():
             netdev = "/proc/1/net/dev"  # pid: host -> host netns counters
     except Exception:
         pass
-    sample = ("awk 'NR==1{t=0;for(i=2;i<=NF;i++)t+=$i;printf \"cpu_total=%s\\ncpu_idle=%s\\n\",t,$5}' " + proc + "/stat; "
+    sample = ("awk 'NR==1{t=0;for(i=2;i<=NF;i++)t+=$i;printf \"cpu_total=%s\\ncpu_idle=%s\\ncpu_iowait=%s\\n\",t,$5,$6}' " + proc + "/stat; "
               "grep -v 'lo:' " + netdev + " | awk -F'[: ]+' 'NF>10 && $1!~/^(veth|br-|docker|tailscale)/{rx+=$2;tx+=$10}END{printf \"net_rx=%s\\nnet_tx=%s\\n\",rx,tx}'")
     cmd = ("echo uptime=$(awk '{d=int($1/86400);h=int($1%86400/3600);m=int($1%3600/60);printf \"%d 天 %d 小时 %d 分钟\",d,h,m}' " + ("/host/proc/uptime" if os.path.exists("/host/proc/uptime") else "/proc/uptime") + "); "
            "echo load=$(cut -d' ' -f1-3 /proc/loadavg); "
            "free -m | awk 'NR==2{printf \"mem=%sMB / %sMB\\nmem_used=%s\\nmem_total=%s\\n\", $3, $2, $3, $2}'; "
-           "df -h ${PANEL_HOST_ROOT:-/} | awk 'NR==2{printf \"disk=%s / %s (%s)\\ndisk_pct=%s\\n\", $3, $2, $5, $5}'; "
+           # -P forces one line: long filesystem names (Synology) wrap
+           # plain df -h output and NR==2 then reads an empty continuation.
+           "df -hP ${PANEL_HOST_ROOT:-/} | awk 'NR==2{if(NF>=6)printf \"disk=%s / %s (%s)\\ndisk_pct=%s\\n\", $3, $2, $5, $5; else printf \"disk=—\\ndisk_pct=0\\n\"}'; "
            + sample.replace("cpu_total", "a_cpu_total").replace("cpu_idle", "a_cpu_idle")
+                   .replace("cpu_iowait", "a_cpu_iowait")
                    .replace("net_rx", "a_net_rx").replace("net_tx", "a_net_tx")
            + "; sleep 1; " + sample)
     hosts = []
@@ -2495,16 +2512,23 @@ def _get_overview_uncached():
             def num(k):
                 try: return float(kv.get(k, "") or 0)
                 except Exception: return 0.0
-            cpu_pct = rx_rate = tx_rate = None
+            cpu_pct = iowait_pct = rx_rate = tx_rate = None
             prev = {"ts": now - 1, "cpu_total": num("a_cpu_total"), "cpu_idle": num("a_cpu_idle"),
+                    "cpu_iowait": num("a_cpu_iowait"),
                     "net_rx": num("a_net_rx"), "net_tx": num("a_net_tx")}
             cur = {"ts": now, "cpu_total": num("cpu_total"), "cpu_idle": num("cpu_idle"),
+                   "cpu_iowait": num("cpu_iowait"),
                    "net_rx": num("net_rx"), "net_tx": num("net_tx")}
             if prev["cpu_total"] and now > prev["ts"]:
                 dt = 1.0
                 dtot = cur["cpu_total"] - prev["cpu_total"]
                 if dtot > 0:
-                    cpu_pct = round(max(0.0, min(100.0, (1 - (cur["cpu_idle"] - prev["cpu_idle"]) / dtot) * 100)), 1)
+                    # True CPU usage excludes iowait: on HDD NAS boxes
+                    # iowait can be 40% and must not read as CPU saturated.
+                    d_idle = cur["cpu_idle"] - prev["cpu_idle"]
+                    d_iowait = max(0.0, cur["cpu_iowait"] - prev["cpu_iowait"])
+                    cpu_pct = round(max(0.0, min(100.0, (1 - (d_idle + d_iowait) / dtot) * 100)), 1)
+                    iowait_pct = round(max(0.0, min(100.0, d_iowait / dtot * 100)), 1)
                 rx_rate = max(0, int((cur["net_rx"] - prev["net_rx"]) / dt))
                 tx_rate = max(0, int((cur["net_tx"] - prev["net_tx"]) / dt))
             _ov_prev[hid] = cur
@@ -2512,7 +2536,7 @@ def _get_overview_uncached():
             hosts.append({"id": hid, "name": name, "uptime": kv.get("uptime", "—"),
                           "load": kv.get("load", "—"), "mem": kv.get("mem", "—"),
                           "disk": kv.get("disk", "—"), "error": "",
-                          "cpu_pct": cpu_pct,
+                          "cpu_pct": cpu_pct, "iowait_pct": iowait_pct,
                           "mem_pct": round(mem_used / mem_total * 100, 1) if mem_total else None,
                           "disk_pct": num("disk_pct".replace("_pct", "_pct")) if False else (float(kv.get("disk_pct", "0").rstrip("%") or 0)),
                           "rx_rate": rx_rate, "tx_rate": tx_rate})
@@ -2764,7 +2788,7 @@ class Handler(BaseHTTPRequestHandler):
             svg, token = make_captcha()
             return self.send_body(json.dumps({"svg": svg, "token": token}))
         if u.path == "/health":
-            return self.send_body('{"ok":true,"version":"1.0.1","build":"2026-12-14"}')
+            return self.send_body('{"ok":true,"version":"1.0.2","build":"2026-12-14"}')
         if not valid_session(self.headers.get("Cookie"), self.headers.get("Host")):
             if u.path == "/":
                 return self.send_body(LOGIN_HTML, "text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
