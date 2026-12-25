@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 import urllib.request
 
-PANEL_VERSION = "1.0.5"
+PANEL_VERSION = "1.0.6"
 PORT = int(os.environ.get("PANEL_PORT", "18088"))
 HOST_NAME = os.environ.get("PANEL_HOST_NAME", "本机")
 PRIORITY = [x for x in os.environ.get("PANEL_PINNED", "").split(",") if x]
@@ -617,6 +617,18 @@ class _IconRedirect(_urlreq.HTTPRedirectHandler):
             raise ValueError("blocked redirect")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
+
+def _sniff_icon(data):
+    """Bitmap type by magic bytes; SVG/XML and anything else -> '' (reject).
+    Serving remote SVG from the panel origin would let its script run with
+    panel privileges when an admin opens the icon URL directly."""
+    if data[:8] == b"\x89PNG\r\n\x1a\n": return "image/png"
+    if data[:3] == b"\xff\xd8\xff": return "image/jpeg"
+    if data[:6] in (b"GIF87a", b"GIF89a"): return "image/gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP": return "image/webp"
+    if data[:4] in (b"\x00\x00\x01\x00", b"\x00\x00\x02\x00"): return "image/x-icon"
+    return ""
+
 _icon_lock = threading.Lock()
 def fetch_icon(slug="", url=""):
     """Fetch+cache an icon PNG; returns (bytes, ctype) or (None, '')."""
@@ -633,19 +645,30 @@ def fetch_icon(slug="", url=""):
     path = os.path.join(base, key + ".png")
     miss = path + ".miss"
     if os.path.exists(path):
-        with open(path, "rb") as f: return f.read(), "image/png"
+        with open(path, "rb") as f: data = f.read()
+        ctype = _sniff_icon(data)
+        if ctype: return data, ctype
+        try: os.remove(path)
+        except Exception: pass
+        return None, ""
     if os.path.exists(miss) and time.time() - os.path.getmtime(miss) < 86400:
         return None, ""
     with _icon_lock:
         if os.path.exists(path):
-            with open(path, "rb") as f: return f.read(), "image/png"
+            with open(path, "rb") as f: data = f.read()
+            ctype = _sniff_icon(data)
+            if ctype: return data, ctype
+            try: os.remove(path)
+            except Exception: pass
+            return None, ""
         try:
             req = _urlreq.Request(src, headers={"User-Agent": "SpeedoPanel/1.0"})
             opener = _urlreq.build_opener(_IconRedirect)
             with opener.open(req, timeout=10) as r:
                 data = r.read(2 * 1024 * 1024 + 1)
                 ctype = r.headers.get_content_type()
-            if len(data) > 2 * 1024 * 1024 or not ctype.startswith("image/"):
+            ctype = _sniff_icon(data)
+            if len(data) > 2 * 1024 * 1024 or not ctype:
                 raise ValueError("bad icon")
             tmp = path + ".tmp"
             with open(tmp, "wb") as f: f.write(data)
@@ -2259,6 +2282,7 @@ function answerConfirm(v){closeModal();if(_confirmResolve){_confirmResolve(v);_c
 
 const PANEL_VERSION='__PANEL_VERSION__';
 const CHANGELOG=[
+ ['1.0.6','2026-12-26',['安全修复：容器图标代理只允许位图（PNG/JPEG/WebP/GIF/ICO），拒绝 SVG 并按文件魔数校验，防止恶意 SVG 在面板源下执行脚本；图标响应增加 CSP sandbox 与 nosniff 头。感谢群友安全检查。']],
  ['1.0.5','2026-12-25',['新增容器图标：设置页可切换首字母 / 真实图标（默认首字母，轻量不加载图标；真实图标按容器 label 与镜像名匹配图标库，匹配不到回退首字母）。','新增更新日志：面板更新后首次进入弹出本次更新内容，设置页可随时查看。','去掉登录图形验证码，保留连续失败 5 次锁定 5 分钟；登录页手机端改为垂直居中。']],
  ['1.0.4','2026-12-25',['修复改密码可能无效：浏览器密码管理器不再把旧密码自动填充到新密码框；新密码与当前密码相同时阻止提交并提示。建议更新后在设置页重新修改一次密码并验证。']],
  ['1.0.3','2026-12-25',['新增主屏幕图标：把面板添加到主屏幕时显示渐变 Logo，不再是字母图标。','面板内更新容器成功后立即清除该容器的更新提示，不再等缓存过期。']],
@@ -3020,7 +3044,7 @@ class Handler(BaseHTTPRequestHandler):
             data, ctype = fetch_icon(q.get("slug", [""])[0], q.get("url", [""])[0])
             if data is None:
                 return self.send_body('{"error":"no icon"}', code=404)
-            return self.send_body(data, ctype, headers={"Cache-Control": "public, max-age=604800"})
+            return self.send_body(data, ctype, headers={"Cache-Control": "public, max-age=604800", "Content-Security-Policy": "default-src 'none'; sandbox", "X-Content-Type-Options": "nosniff", "Content-Disposition": 'inline; filename="icon"'})
         elif u.path == "/api/hosts":
             self.send_body(json.dumps(get_hosts(force=q.get("force") == ["1"]), ensure_ascii=False))
         elif u.path == "/api/logs":

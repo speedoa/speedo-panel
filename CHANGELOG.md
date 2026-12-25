@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.0.6（2026-12-26）
+
+安全修复，感谢群友安全检查：
+
+- 容器图标代理只允许位图（PNG / JPEG / WebP / GIF / ICO），明确拒绝 SVG，并按文件魔数校验实际类型（不只信响应头）；此前恶意 SVG 图标可能在面板源下以 `image/svg+xml` 返回，管理员被诱导直接打开时脚本可借面板源权限发管理请求。label 图标为 SVG 的容器回退首字母。
+- 图标响应增加 `Content-Security-Policy: default-src 'none'; sandbox`、`X-Content-Type-Options: nosniff` 安全头。
+- 已缓存的非位图图标会在读取时校验并清除。
+
 ## v1.0.5（2026-12-25）
 
 - 新增容器图标：设置页可切换首字母（默认，轻量不加载图标）/ 真实图标；真实图标按容器 label 与镜像名匹配 dashboard-icons 图标库，面板代理缓存，匹配不到回退首字母。
