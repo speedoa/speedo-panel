@@ -6,6 +6,16 @@
 
 作者：Speedo
 
+## 界面预览
+
+![概览](docs/screenshots/overview.png)
+
+![容器](docs/screenshots/containers.png)
+
+![风格](docs/screenshots/styles.png)
+
+<p align="center"><img src="docs/screenshots/mobile.png" width="360" alt="手机端概览"></p>
+
 ## 功能
 
 - **概览**：CPU / 内存 / 磁盘 / 实时流量动态指标与曲线，
