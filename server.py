@@ -3,8 +3,10 @@
 import hashlib, hmac, json, os, re, secrets, subprocess, threading, time
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
+import urllib.request
 
+PANEL_VERSION = "1.0.5"
 PORT = int(os.environ.get("PANEL_PORT", "18088"))
 HOST_NAME = os.environ.get("PANEL_HOST_NAME", "本机")
 PRIORITY = [x for x in os.environ.get("PANEL_PINNED", "").split(",") if x]
@@ -542,6 +544,119 @@ def parse_json_lines(text):
             except json.JSONDecodeError: pass
     return out
 
+# --- Container icons ---
+ICON_ALIASES = {
+    "embytwo": "emby", "fastemby": "emby", "embyserver": "emby",
+    "clouddrive2": "clouddrive", "portainer-ce": "portainer",
+    "openresty": "nginx", "frpc": "frp", "frps": "frp",
+    "php-runtime": "php", "xiaoya": "alist", "xiaoya-tvbox": "alist",
+    "xiaoyakeeper": "alist", "xiaoya-emd": "alist",
+    "xiaoya-115cleaner": "alist", "xiaoya-glue": "alist",
+    "alipan-tv-auth": "aliyun", "ncm-api": "music",
+    "dockercopilot": "docker", "speedo-panel": "docker",
+    "speedo-panel-test": "docker", "worker-host": "cloudflare",
+    "worker-host-hgc": "cloudflare",
+}
+def _icon_slug(name, image):
+    cands = []
+    base = (image or "").split("@")[0]
+    base = base.rsplit("/", 1)[-1].rsplit(":", 1)[0].lower()
+    for raw in (base, (name or "").lower()):
+        t = re.sub(r"[^a-z0-9-]", "-", raw).strip("-")
+        if not t: continue
+        variants = [t]
+        if t.startswith("1panel-"): variants.append("1panel")
+        for suf in ("-ce", "-server", "-api", "-app", "-web", "-latest", "-amd", "-amd64"):
+            if t.endswith(suf): variants.append(t[:-len(suf)])
+        if t.startswith("xiaoya"): variants.append("alist")
+        for v in variants:
+            cands.append(ICON_ALIASES.get(v, v))
+    seen = []
+    for c in cands:
+        if c and c not in seen: seen.append(c)
+    return seen[0] if seen else ""
+
+def _label_icons():
+    """name -> icon label value (URL or icon name); one inspect call."""
+    fmt = ('{{.Name}}|{{index .Config.Labels "icon"}}|'
+           '{{index .Config.Labels "dashboard.icon"}}|'
+           '{{index .Config.Labels "homepage.icon"}}|'
+           '{{index .Config.Labels "com.docker.desktop.extension.icon"}}')
+    try:
+        rc, out, _ = run(["sh", "-c",
+            "docker inspect $(docker ps -aq) --format '" + fmt + "' 2>/dev/null"], 15)
+        if rc != 0: return {}
+        res = {}
+        for line in out.splitlines():
+            parts = line.split("|")
+            if len(parts) != 5: continue
+            val = next((x.strip() for x in parts[1:] if x.strip()), "")
+            if val: res[parts[0].lstrip("/")] = val
+        return res
+    except Exception:
+        return {}
+
+
+import ipaddress, socket as _socket, urllib.request as _urlreq
+def _icon_url_ok(url):
+    try:
+        u = urlparse(url)
+        if u.scheme not in ("http", "https") or not u.hostname:
+            return False
+        for info in _socket.getaddrinfo(u.hostname, None):
+            ip = ipaddress.ip_address(info[4][0])
+            if (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+                return False
+        return True
+    except Exception:
+        return False
+class _IconRedirect(_urlreq.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _icon_url_ok(newurl):
+            raise ValueError("blocked redirect")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+_icon_lock = threading.Lock()
+def fetch_icon(slug="", url=""):
+    """Fetch+cache an icon PNG; returns (bytes, ctype) or (None, '')."""
+    if url:
+        if not _icon_url_ok(url): return None, ""
+        key = "url-" + hashlib.sha256(url.encode()).hexdigest()[:24]
+        src = url
+    else:
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,60}", slug or ""): return None, ""
+        key = slug
+        src = f"https://cdn.jsdelivr.net/gh/homarr-labs/dashboard-icons/png/{slug}.png"
+    base = os.path.join(os.path.dirname(os.environ.get("PANEL_SETTINGS", "/data/settings.json")) or ".", "icons")
+    os.makedirs(base, exist_ok=True)
+    path = os.path.join(base, key + ".png")
+    miss = path + ".miss"
+    if os.path.exists(path):
+        with open(path, "rb") as f: return f.read(), "image/png"
+    if os.path.exists(miss) and time.time() - os.path.getmtime(miss) < 86400:
+        return None, ""
+    with _icon_lock:
+        if os.path.exists(path):
+            with open(path, "rb") as f: return f.read(), "image/png"
+        try:
+            req = _urlreq.Request(src, headers={"User-Agent": "SpeedoPanel/1.0"})
+            opener = _urlreq.build_opener(_IconRedirect)
+            with opener.open(req, timeout=10) as r:
+                data = r.read(2 * 1024 * 1024 + 1)
+                ctype = r.headers.get_content_type()
+            if len(data) > 2 * 1024 * 1024 or not ctype.startswith("image/"):
+                raise ValueError("bad icon")
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f: f.write(data)
+            os.replace(tmp, path)
+            return data, ctype
+        except Exception:
+            try: open(miss, "w").close()
+            except Exception: pass
+            return None, ""
+
+
 def collect(host_id):
     """Return (containers, error) for the local Docker host."""
     timeout = 20
@@ -573,8 +688,12 @@ def collect(host_id):
             fetch("stats")
             if outs["stats"][0] != 0 and first and first[0] == 0:
                 outs["stats"] = first
+        label_icons = {}
+        def fetch_labels():
+            label_icons.update(_label_icons())
         ts = [threading.Thread(target=fetch, args=("ps",)),
-              threading.Thread(target=fetch_stats)]
+              threading.Thread(target=fetch_stats),
+              threading.Thread(target=fetch_labels)]
         for t in ts: t.start()
         for t in ts: t.join()
         rc, ps_out, ps_err = outs["ps"]
@@ -596,6 +715,7 @@ def collect(host_id):
                 "ports": c.get("Ports", ""),
                 "cpu": s.get("CPUPerc", ""), "mem": s.get("MemUsage", ""),
                 "memPerc": s.get("MemPerc", ""),
+                "icon": label_icons.get(name) or _icon_slug(name, c.get("Image", "")),
                 "haveUpdate": (selfcheck.get(name) or {}).get("haveUpdate") is True,
                 "selfUpdate": (selfcheck.get(name) or {}).get("haveUpdate"),
                 "selfNote": (selfcheck.get(name) or {}).get("note", ""),
@@ -762,35 +882,6 @@ def change_account(current_password, new_username, new_password):
     return True, "账号已更新，请用新账号重新登录"
 
 
-def make_captcha():
-    auth = ensure_auth()
-    code = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZ23456789") for _ in range(4))
-    exp = str(int(time.time()) + 300)
-    sig = hmac.new(auth["secret"].encode(), f"captcha.{code}.{exp}".encode(),
-                   hashlib.sha256).hexdigest()
-    chars = "".join(
-        f'<text x="{18 + i * 26}" y="{30 + (i % 2) * 6}" font-size="26" font-weight="700" '
-        f'fill="{"#7cc4ff" if i % 2 else "#ffd479"}" transform="rotate({-8 + i * 5} {18 + i * 26} 30)">{c}</text>'
-        for i, c in enumerate(code))
-    svg = (f'<svg xmlns="http://www.w3.org/2000/svg" width="120" height="44">'
-           f'<rect width="120" height="44" rx="10" fill="#0f1420"/>'
-           f'<path d="M4 34 Q 40 8 70 26 T 116 14" stroke="#3a4a6b" fill="none" stroke-width="2"/>'
-           f'{chars}</svg>')
-    return svg, f"{exp}.{sig}"
-
-def check_captcha(code, token):
-    try:
-        auth = ensure_auth()
-        exp, sig = str(token).split(".", 1)
-        if int(exp) < time.time():
-            return False
-        want = hmac.new(auth["secret"].encode(),
-                        f"captcha.{str(code).strip().upper()}.{exp}".encode(),
-                        hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, want)
-    except Exception:
-        return False
-
 _login_fails = {}
 
 
@@ -911,13 +1002,10 @@ button.go:hover{filter:brightness(1.1);transform:translateY(-1px)}
 button.go:active{transform:translateY(0)}
 .err{color:#fda4af;font-size:13px;min-height:18px;margin-bottom:6px}
 .pwrow{position:relative}.pwrow input{padding-right:46px}.pwrow button{z-index:2;position:absolute;right:6px;top:50%;transform:translateY(-58%);border:0;background:transparent;color:#8fa3c4;cursor:pointer;padding:8px;display:grid;place-items:center}.pwrow button:hover{color:#eef2fb}
-.caprow{display:flex;gap:10px;align-items:flex-start}
-.caprow input{flex:1;margin:0}
-.caprow img{height:48px;border-radius:12px;cursor:pointer;border:1px solid rgba(255,255,255,.14)}
 .dots{display:flex;gap:7px;justify-content:center;margin-top:20px}
 .dots i{width:7px;height:7px;border-radius:50%;background:rgba(255,255,255,.3);transition:.4s;cursor:pointer}
 .dots i.on{background:#fff;width:20px;border-radius:4px}
-@media(max-width:760px){body{place-items:start center;padding-top:9dvh}}
+@media(max-width:760px){body{place-items:center;padding-bottom:6dvh}}
 .foot{position:fixed;bottom:18px;left:0;right:0;text-align:center;color:rgba(255,255,255,.55);font-size:12px}
 </style></head><body>
 <div class="bg bg1 on"></div><div class="bg bg2"></div><div class="bg bg3"></div><div class="bg bg4"></div>
@@ -930,15 +1018,10 @@ button.go:active{transform:translateY(0)}
 <div class="err" id="err"></div>
 <label>用户名</label><input id="u" placeholder="用户名" autocomplete="username">
 <label>密码</label><div class="pwrow"><input id="p" type="password" placeholder="密码" autocomplete="current-password"><button type="button" id="eye" aria-label="显示密码" title="显示密码"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg></button></div>
-<label>图形验证码</label>
-<div class="caprow" style="margin-bottom:18px">
-<input id="c" placeholder="输入验证码" autocomplete="off">
-<img id="cap" alt="验证码" title="点击刷新" onclick="loadCap()">
-</div>
 <button class="go" onclick="login()">登 录</button>
 <div class="dots" id="dots"></div>
 </div>
-<div class="foot">Speedo Panel v1.0.4 · 作者 Speedo</div>
+<div class="foot">Speedo Panel v__PANEL_VERSION__ · 作者 Speedo</div>
 <script>
 const bgs=[...document.querySelectorAll('.bg')],dotsEl=document.getElementById('dots');
 let cur=0,timer;
@@ -949,22 +1032,15 @@ function show(i){bgs[cur].classList.remove('on');dots[cur].classList.remove('on'
   cur=i;bgs[cur].classList.add('on');dots[cur].classList.add('on')}
 function restart(){clearInterval(timer);timer=setInterval(()=>show((cur+1)%bgs.length),7000)}
 restart();
-let capToken='';
-async function loadCap(){
-  const d=await (await fetch('/api/captcha')).json();
-  capToken=d.token;cap.src='data:image/svg+xml;utf8,'+encodeURIComponent(d.svg);
-}
-loadCap();
 async function login(){
   const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({username:u.value,password:p.value,captcha:c.value,captchaToken:capToken})});
+    body:JSON.stringify({username:u.value,password:p.value})});
   const d=await r.json();
-  if(d.ok)location.reload();else{err.textContent=d.msg||'登录失败';loadCap();c.value='';}
+  if(d.ok)location.reload();else{err.textContent=d.msg||'登录失败';}
 }
 eye.onclick=()=>{const show=p.type==='password';p.type=show?'text':'password';
   eye.innerHTML=show?'<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/></svg>':'<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/></svg>';eye.title=show?'隐藏密码':'显示密码';eye.setAttribute('aria-label',eye.title);p.focus()};
-c.addEventListener('keydown',e=>{if(e.key==='Enter')login()});
-p.addEventListener('keydown',e=>{if(e.key==='Enter')c.focus()});
+p.addEventListener('keydown',e=>{if(e.key==='Enter')login()});
 u.addEventListener('keydown',e=>{if(e.key==='Enter')p.focus()});
 </script></body></html>"""
 
@@ -1120,6 +1196,9 @@ padding:14px;cursor:pointer;text-align:left;box-shadow:var(--shadow)}
 .mock-poster .rail{padding:0}
 .mock-poster .poster{flex-basis:64px;border-radius:9px;padding:7px}
 .mock-poster .poster .ini{font-size:13px;top:6px;left:6px;width:24px;height:24px;border-radius:8px}
+.ini img,.avatar img,.cicon img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;padding:4px;box-sizing:border-box;background:#fff;border-radius:inherit}
+.avatar{position:relative;overflow:hidden}
+.cicon{position:relative;width:30px;height:30px;border-radius:9px;flex:none;display:grid;place-items:center;font-weight:800;color:#fff;overflow:hidden}
 .mock-poster .poster .sd{top:8px;right:8px;width:7px;height:7px}
 .mock-poster .poster{flex-basis:76px}
 .mock-poster .poster b{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -1378,7 +1457,7 @@ body.single-host .mock-poster .poster,.mock-poster .poster{flex:none;width:auto;
   <button data-page="backup" data-tip="备份" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg><span>备份</span></button>
   <button data-page="styles" data-tip="风格" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg><span>风格</span></button>
   <button data-page="about" data-tip="设置"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span>设置</span></button>
-  <div class="side-foot"><span class="side-ver">v1.0.4</span></div>
+  <div class="side-foot"><span class="side-ver">v__PANEL_VERSION__</span></div>
   <button data-tip="退出登录" class="nav-extra" onclick="logout()"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span>退出登录</span></button>
 </nav>
 <main><div class="wrap">
@@ -1412,6 +1491,8 @@ body.single-host .mock-poster .poster,.mock-poster .poster{flex:none;width:auto;
 <script>
 const $=s=>document.querySelector(s);
 let DATA=null,IMAGES=null,OVERVIEW=null,FILTER='all',PAGE='overview';
+let ICON_MODE=localStorage.getItem('iconMode')||'letter';
+function setIconMode(v){ICON_MODE=v;localStorage.setItem('iconMode',v);render();toast(v==='real'?'已切换真实图标':'已切换首字母图标')}
 let STYLE=localStorage.getItem('style')||'poster';
 function toggleNav(){document.body.classList.toggle('nav-collapsed');
   localStorage.setItem('navCollapsed',document.body.classList.contains('nav-collapsed')?'1':'')}
@@ -1422,6 +1503,7 @@ let IMGFILTER='all';
 let BATCH=false;const SELECTED=new Set();
 function selKey(h,c){return h.id+':'+c.name}
 function toggleSel(hid,name){const k=hid+':'+name;SELECTED.has(k)?SELECTED.delete(k):SELECTED.add(k);render()}
+function iconImg(c){if(ICON_MODE!=='real'||!c.icon)return'';const src=/^https?:\/\//.test(c.icon)?'/api/icon?url='+encodeURIComponent(c.icon):'/api/icon?slug='+encodeURIComponent(c.icon);return `<img src="${src}" alt="" loading="lazy" onerror="this.remove()">`}
 function cardClick(hid,name){BATCH?toggleSel(hid,name):openDetail(hid,name)}
 function selBox(h,c){return BATCH?`<span class="selbox${SELECTED.has(selKey(h,c))?' on':''}" aria-hidden="true">${SELECTED.has(selKey(h,c))?ic('check',13):''}</span>`:''}
 let EXPANDED=new Set(JSON.parse(localStorage.getItem('expanded')||'[]'));
@@ -1527,14 +1609,14 @@ function posterHTML(h,c){
   const ini=esc(c.name[0].toUpperCase());
   const usage=c.state==='running'&&c.cpu?esc(c.cpu):'';
   return `<div class="poster" tabindex="0" role="button" aria-label="${esc(c.name)}，${c.haveUpdate?'有更新':(c.state==='running'?'运行中':'已停止')}" style="${grad(c.name)}" onclick="cardClick('${h.id}','${esc(c.name)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();cardClick('${h.id}','${esc(c.name)}')}">
-    <div class="wm">${ini}</div>${selBox(h,c)}<div class="ini">${ini}</div><div class="sd ${sdCls(c)}"></div>
+    <div class="wm">${ini}</div>${selBox(h,c)}<div class="ini">${ini}${iconImg(c)}</div><div class="sd ${sdCls(c)}"></div>
     <b>${esc(c.name)}</b>
     <div class="meta"><span class="pill${c.haveUpdate?' upd':''}">${c.haveUpdate?'有更新':(c.state==='running'?'运行中':'已停止')}</span>
     ${usage?`<span class="usage">${usage}</span>`:''}</div></div>`;
 }
 function rowHTML(h,c){
   return `<div class="crow" tabindex="0" role="button" aria-label="${esc(c.name)}" onclick="cardClick('${h.id}','${esc(c.name)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();cardClick('${h.id}','${esc(c.name)}')}">
-    ${selBox(h,c)}<div class="sdot ${sdCls(c)}"></div>
+    ${selBox(h,c)}<div class="cicon" style="${grad(c.name)}">${esc(c.name[0].toUpperCase())}${iconImg(c)}</div><div class="sdot ${sdCls(c)}"></div>
     <div class="grow"><div class="nm">${esc(c.name)}${c.haveUpdate?(BLACKLIST.has(c.name)?'<span class="badge lock">有更新·禁更</span>':'<span class="badge">有更新</span>'):''}</div>
     <div class="st">${esc(c.status)} · ${esc(c.image)}</div></div>
     <div class="st">${c.cpu?('CPU '+esc(c.cpu)):'—'}<br>${esc(c.mem||'—')}</div></div>`;
@@ -1542,7 +1624,7 @@ function rowHTML(h,c){
 function cardHTML(h,c){
   const pct=parseFloat(c.memPerc)||0;
   return `<div class="card"><div class="head" tabindex="0" role="button" aria-label="${esc(c.name)} 详情" style="cursor:pointer" onclick="cardClick('${h.id}','${esc(c.name)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();cardClick('${h.id}','${esc(c.name)}')}" title="查看详情">
-    ${selBox(h,c)}<div class="avatar" style="${grad(c.name)}">${esc(c.name[0].toUpperCase())}</div>
+    ${selBox(h,c)}<div class="avatar" style="${grad(c.name)}">${esc(c.name[0].toUpperCase())}${iconImg(c)}</div>
     <div style="min-width:0"><div class="name" title="${esc(c.image)}">${esc(c.name)}${c.haveUpdate?(BLACKLIST.has(c.name)?'<span class="badge lock">有更新·禁更</span>':'<span class="badge">有更新</span>'):''}</div>
     <div class="state ${c.state==='running'?'':'off'}">${esc(c.status)}</div></div></div>
     <div class="mrow2"><span>CPU</span><div class="bar${barLvl(parseFloat(c.cpu)||0)}"><i style="width:${Math.min(parseFloat(c.cpu)||0,100)}%"></i></div><span class="val">${esc(c.cpu||'—')}</span></div>
@@ -1936,11 +2018,13 @@ function renderAbout(){
     ['minimal','极简排版','黑白粗线大数字，信息密度最高'],
     ['classic','经典卡片','最初的卡片列表']];
   return `<div class="panel">
-    <div class="row"><span class="k">面板版本</span><span class="ver">v1.0.4</span></div>
+    <div class="row"><span class="k">面板版本</span><span class="ver">v__PANEL_VERSION__</span></div>
+    <div class="row"><span class="k">${ic('news',15)} 更新日志</span><button class="btn" style="flex:none;padding:6px 16px" onclick="showChangelog(CHANGELOG)">查看</button></div>
     <div class="row"><span class="k">${ic('users',15)} 作者</span><b>Speedo</b></div>
     <div class="row"><span class="k">${ic('hammer',15)} 构建日期</span><b>2026-12-14</b></div>
     <div class="row"><span class="k">${ic('disk',15)} 容器备份</span><button class="btn" style="flex:none;padding:6px 16px" onclick="gotoPage('backup')">备份管理</button></div>
     <div class="row"><span class="k">${ic('star',15)} 界面风格</span><button class="btn" style="flex:none;padding:6px 16px" onclick="gotoPage('styles')">选择风格</button></div>
+    <div class="row"><span class="k">${ic('star',15)} 容器图标</span><span style="display:flex;gap:8px"><button class="btn${ICON_MODE!=='real'?' main':''}" style="flex:none;padding:6px 16px" onclick="setIconMode('letter')">首字母</button><button class="btn${ICON_MODE==='real'?' main':''}" style="flex:none;padding:6px 16px" onclick="setIconMode('real')">真实图标</button></span></div>
     <div class="row"><span class="k">${ic('user',15)} 登录状态</span><button class="btn" style="flex:none;padding:6px 16px" onclick="logout()">退出登录</button></div></div>
   <section class="host"><div class="host-head"><h2>${ic('user')} 账号管理</h2>
     <span class="host-meta">改完需要用新账号重新登录</span></div>
@@ -2172,9 +2256,57 @@ function askConfirm(text,btnLabel){
   });
 }
 function answerConfirm(v){closeModal();if(_confirmResolve){_confirmResolve(v);_confirmResolve=null}}
-function closeModal(){$('#modal').classList.remove('open')}
+
+const PANEL_VERSION='__PANEL_VERSION__';
+const CHANGELOG=[
+ ['1.0.5','2026-12-25',['新增容器图标：设置页可切换首字母 / 真实图标（默认首字母，轻量不加载图标；真实图标按容器 label 与镜像名匹配图标库，匹配不到回退首字母）。','新增更新日志：面板更新后首次进入弹出本次更新内容，设置页可随时查看。','去掉登录图形验证码，保留连续失败 5 次锁定 5 分钟；登录页手机端改为垂直居中。']],
+ ['1.0.4','2026-12-25',['修复改密码可能无效：浏览器密码管理器不再把旧密码自动填充到新密码框；新密码与当前密码相同时阻止提交并提示。建议更新后在设置页重新修改一次密码并验证。']],
+ ['1.0.3','2026-12-25',['新增主屏幕图标：把面板添加到主屏幕时显示渐变 Logo，不再是字母图标。','面板内更新容器成功后立即清除该容器的更新提示，不再等缓存过期。']],
+ ['1.0.2','2026-12-25',['整机 CPU 改为真实占用，等待磁盘（iowait）单独标注。','单容器 CPU 改为两次采样，修复老版本 Docker 上虚高。','修复群晖等长文件系统名导致磁盘占用显示 0%。']],
+ ['1.0.1','2026-12-25',['修复 NAS 机械盘上容器页、镜像页查询超时清零，查询失败保留上一份列表。','手机底栏精简为 5 个，备份、风格、退出登录收进设置页。','「关于」页改名「设置」。']],
+ ['1.0.0','2026-12-25',['首个公开版本：概览、容器、镜像、资源、备份、设置，手机与电脑自适应，四种界面风格，amd64 + arm64 双架构。']],
+];
+function verCmp(a,b){const x=String(a).split('.').map(Number),y=String(b).split('.').map(Number);for(let i=0;i<3;i++){if((x[i]||0)!==(y[i]||0))return (x[i]||0)-(y[i]||0)}return 0}
+function changelogHtml(entries){
+  return entries.map(e=>`<div style="margin-bottom:10px"><span style="font-weight:500">v${e[0]}</span> <span style="opacity:.6;font-size:12px">${e[1]}</span><ul style="margin:3px 0 0;padding-left:18px;line-height:1.55">${e[2].map(t=>`<li>${esc(t)}</li>`).join('')}</ul></div>`).join('');
+}
+function showChangelog(entries,title,mode){
+  const mt=$('#modalTitle');mt.textContent=title||'更新日志';
+  mt.style.fontWeight='500';mt.style.fontSize='15px';
+  let shown=entries,note='',moreBtn='';
+  if(mode==='auto'){
+    // 自动弹窗只显示最新版本；跨版本最多最近两个版本，条目总数封顶 6 条
+    shown=[];let count=0;
+    for(const e of entries.slice(0,2)){
+      const items=e[2].slice(0,Math.max(0,6-count));
+      if(items.length)shown.push([e[0],e[1],items]);
+      count+=items.length;
+    }
+    const total=entries.reduce((n,e)=>n+e[2].length,0);
+    if(entries.length>shown.length||total>count)
+      note='<div style="opacity:.6;font-size:12.5px;margin-top:2px">更多更新内容可在设置页「更新日志」查看全部。</div>';
+  }else if(mode!=='all'&&entries.length>3){
+    // 设置页手动查看默认只展开最近 3 个版本，更早的点开再看
+    shown=entries.slice(0,3);
+    moreBtn='<button class="btn" style="width:100%;margin-top:2px" onclick="showChangelog(CHANGELOG,\'更新日志\',\'all\')">查看更早版本</button>';
+  }
+  $('#modalBody').innerHTML=`<div class="detail" style="font-size:14px"><div style="max-height:60vh;overflow-y:auto;padding-right:4px">${changelogHtml(shown)}${note}${moreBtn}</div><div class="actions"><button class="btn main" onclick="ackChangelog()">知道了</button></div></div>`;
+  $('#modal').classList.add('open');
+}
+function ackChangelog(){localStorage.setItem('lastSeenVersion',PANEL_VERSION);closeModal()}
+function checkWhatsNew(){
+  const seen=localStorage.getItem('lastSeenVersion');
+  if(!seen){localStorage.setItem('lastSeenVersion',PANEL_VERSION);return}
+  if(verCmp(PANEL_VERSION,seen)>0){
+    const fresh=CHANGELOG.filter(e=>verCmp(e[0],seen)>0&&verCmp(e[0],PANEL_VERSION)<=0);
+    if(fresh.length)showChangelog(fresh,'面板已更新到 v'+PANEL_VERSION,'auto');
+    else localStorage.setItem('lastSeenVersion',PANEL_VERSION);
+  }
+}
+
+function closeModal(){$('#modal').classList.remove('open');const mt=$('#modalTitle');mt.style.fontWeight='';mt.style.fontSize=''}
 $('#modal').onclick=e=>{if(e.target.id==='modal')closeModal()};
-gotoPage(location.hash.slice(1)||'overview');load();loadOverview();loadSettings();
+gotoPage(location.hash.slice(1)||'overview');load();loadOverview();loadSettings();checkWhatsNew();
 setInterval(()=>{if(!document.hidden&&!$('#modal').classList.contains('open'))load()},20000);
 setInterval(()=>{if(!document.hidden&&PAGE==='overview'&&!$('#modal').classList.contains('open'))loadOverview()},5000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&PAGE==='overview')loadOverview()});
@@ -2873,20 +3005,22 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
     def do_GET(self):
         u = urlparse(self.path); q = parse_qs(u.query)
-        if u.path == "/api/captcha":
-            svg, token = make_captcha()
-            return self.send_body(json.dumps({"svg": svg, "token": token}))
         if u.path == "/health":
-            return self.send_body('{"ok":true,"version":"1.0.4","build":"2026-12-14"}')
+            return self.send_body('{"ok":true,"version":"' + PANEL_VERSION + '","build":"2026-12-14"}')
         if u.path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
             return self.send_body(base64.b64decode(APPLE_TOUCH_ICON), "image/png",
                                   headers={"Cache-Control": "public, max-age=86400"})
         if not valid_session(self.headers.get("Cookie"), self.headers.get("Host")):
             if u.path == "/":
-                return self.send_body(LOGIN_HTML, "text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
+                return self.send_body(LOGIN_HTML.replace("__PANEL_VERSION__", PANEL_VERSION), "text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
             return self.send_body('{"error":"unauthorized"}', code=401)
         if u.path == "/":
-            self.send_body(HTML, "text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
+            self.send_body(HTML.replace("__PANEL_VERSION__", PANEL_VERSION), "text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
+        elif u.path == "/api/icon":
+            data, ctype = fetch_icon(q.get("slug", [""])[0], q.get("url", [""])[0])
+            if data is None:
+                return self.send_body('{"error":"no icon"}', code=404)
+            return self.send_body(data, ctype, headers={"Cache-Control": "public, max-age=604800"})
         elif u.path == "/api/hosts":
             self.send_body(json.dumps(get_hosts(force=q.get("force") == ["1"]), ensure_ascii=False))
         elif u.path == "/api/logs":
@@ -2984,9 +3118,6 @@ class Handler(BaseHTTPRequestHandler):
                 if time.time() < until:
                     return self.send_body(json.dumps(
                         {"ok": False, "msg": "尝试太多次，请 5 分钟后再试"}, ensure_ascii=False))
-                if not check_captcha(d.get("captcha", ""), d.get("captchaToken", "")):
-                    return self.send_body(json.dumps(
-                        {"ok": False, "msg": "图形验证码不对"}, ensure_ascii=False))
                 if check_login(d.get("username", ""), d.get("password", "")):
                     log_event(path, {"host": ip}, True)
                     _login_fails.pop(ip, None)
