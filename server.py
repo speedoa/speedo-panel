@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Speedo Panel - container management panel. Stdlib only."""
 import hashlib, hmac, json, os, re, secrets, subprocess, threading, time
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -792,9 +793,93 @@ def check_captcha(code, token):
 
 _login_fails = {}
 
+
+# Home-screen icon (180x180 PNG, full-bleed; iOS rounds the corners itself)
+APPLE_TOUCH_ICON = (
+    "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")
+
 LOGIN_HTML = """<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Speedo Panel 登录</title><style>
+<title>Speedo Panel 登录</title>
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-title" content="Speedo Panel">
+<meta name="theme-color" content="#0f1420"><style>
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;min-height:100dvh;display:grid;place-items:center;overflow:hidden;color:#eef2fb;
 font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif}
@@ -853,7 +938,7 @@ button.go:active{transform:translateY(0)}
 <button class="go" onclick="login()">登 录</button>
 <div class="dots" id="dots"></div>
 </div>
-<div class="foot">Speedo Panel v1.0.2 · 作者 Speedo</div>
+<div class="foot">Speedo Panel v1.0.3 · 作者 Speedo</div>
 <script>
 const bgs=[...document.querySelectorAll('.bg')],dotsEl=document.getElementById('dots');
 let cur=0,timer;
@@ -911,6 +996,7 @@ def do_update(host, container):
                 data = dict(data)
                 data[container] = dict(data[container], haveUpdate=False, note="")
             _selfcheck_cache[host] = (0, data)
+            _selfcheck_save()
     threading.Thread(target=work, daemon=True).start()
     return True, "started"
 
@@ -933,6 +1019,8 @@ HTML = r"""<!DOCTYPE html>
 <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f1420">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>Speedo Panel · 容器管理面板</title>
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-title" content="Speedo Panel">
 <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2048%2048%27%3E%3Cdefs%3E%3ClinearGradient%20id%3D%27g%27%20x1%3D%270%27%20y1%3D%270%27%20x2%3D%271%27%20y2%3D%271%27%3E%3Cstop%20offset%3D%270%27%20stop-color%3D%27%2338e1c6%27%2F%3E%3Cstop%20offset%3D%27.55%27%20stop-color%3D%27%233aa0ff%27%2F%3E%3Cstop%20offset%3D%271%27%20stop-color%3D%27%237b2ff7%27%2F%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Crect%20x%3D%272%27%20y%3D%272%27%20width%3D%2744%27%20height%3D%2744%27%20rx%3D%2712%27%20fill%3D%27url%28%23g%29%27%2F%3E%3Cg%20fill%3D%27%23fff%27%3E%3Crect%20x%3D%2712%27%20y%3D%2712%27%20width%3D%2710%27%20height%3D%278%27%20rx%3D%272%27%2F%3E%3Crect%20x%3D%2724%27%20y%3D%2712%27%20width%3D%2710%27%20height%3D%278%27%20rx%3D%272%27%20opacity%3D%27.7%27%2F%3E%3Crect%20x%3D%2712%27%20y%3D%2722%27%20width%3D%2710%27%20height%3D%278%27%20rx%3D%272%27%20opacity%3D%27.7%27%2F%3E%3Crect%20x%3D%2724%27%20y%3D%2722%27%20width%3D%2710%27%20height%3D%278%27%20rx%3D%272%27%2F%3E%3C%2Fg%3E%3Cpath%20d%3D%27M10%2036h18l-3%204H13z%27%20fill%3D%27%23fff%27%2F%3E%3C%2Fsvg%3E">
 <style>
 :root{--bg:#f4f6fb;--card:#fff;--text:#17202e;--muted:#5f6b7d;--border:#e3e8f2;--accent:#5865f2;
@@ -1290,7 +1378,7 @@ body.single-host .mock-poster .poster,.mock-poster .poster{flex:none;width:auto;
   <button data-page="backup" data-tip="备份" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg><span>备份</span></button>
   <button data-page="styles" data-tip="风格" class="nav-extra"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"/><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"/><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"/><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/></svg><span>风格</span></button>
   <button data-page="about" data-tip="设置"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg><span>设置</span></button>
-  <div class="side-foot"><span class="side-ver">v1.0.2</span></div>
+  <div class="side-foot"><span class="side-ver">v1.0.3</span></div>
   <button data-tip="退出登录" class="nav-extra" onclick="logout()"><svg class="ic" width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg><span>退出登录</span></button>
 </nav>
 <main><div class="wrap">
@@ -1848,7 +1936,7 @@ function renderAbout(){
     ['minimal','极简排版','黑白粗线大数字，信息密度最高'],
     ['classic','经典卡片','最初的卡片列表']];
   return `<div class="panel">
-    <div class="row"><span class="k">面板版本</span><span class="ver">v1.0.2</span></div>
+    <div class="row"><span class="k">面板版本</span><span class="ver">v1.0.3</span></div>
     <div class="row"><span class="k">${ic('users',15)} 作者</span><b>Speedo</b></div>
     <div class="row"><span class="k">${ic('hammer',15)} 构建日期</span><b>2026-12-14</b></div>
     <div class="row"><span class="k">${ic('disk',15)} 容器备份</span><button class="btn" style="flex:none;padding:6px 16px" onclick="gotoPage('backup')">备份管理</button></div>
@@ -2788,7 +2876,10 @@ class Handler(BaseHTTPRequestHandler):
             svg, token = make_captcha()
             return self.send_body(json.dumps({"svg": svg, "token": token}))
         if u.path == "/health":
-            return self.send_body('{"ok":true,"version":"1.0.2","build":"2026-12-14"}')
+            return self.send_body('{"ok":true,"version":"1.0.3","build":"2026-12-14"}')
+        if u.path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
+            return self.send_body(base64.b64decode(APPLE_TOUCH_ICON), "image/png",
+                                  headers={"Cache-Control": "public, max-age=86400"})
         if not valid_session(self.headers.get("Cookie"), self.headers.get("Host")):
             if u.path == "/":
                 return self.send_body(LOGIN_HTML, "text/html; charset=utf-8", headers={"Cache-Control": "no-store"})
