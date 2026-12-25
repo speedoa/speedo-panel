@@ -1,0 +1,24 @@
+services:
+  speedo-panel:
+    image: speedoa/speedo-panel:latest
+    # build: .   # 从源码本地构建时取消注释并注释掉上面 image 行
+    container_name: speedo-panel
+    pid: host
+    restart: unless-stopped
+    ports:
+      - "18088:18088"
+    environment:
+      # 首次启动的管理员账号（只在第一次生效，之后在面板「关于」里改）
+      PANEL_ADMIN_USER: admin
+      PANEL_ADMIN_PASSWORD: "请改成你自己的强密码"
+      PANEL_HOST_NAME: "本机"
+      TZ: Asia/Shanghai
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/data
+      # 可选：让概览页磁盘占用显示宿主机根分区（只读）
+      # - /:/host:ro
+    # 可选环境变量（取消注释时加到上面的 environment 里，不要另起一个 environment）：
+    #   PANEL_HOST_ROOT: /host
+    #   PANEL_REGISTRY_MIRRORS: "docker.1ms.run"
+    #   PANEL_PROXY: "http://192.168.1.3:7890"

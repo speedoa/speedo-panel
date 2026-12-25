@@ -1,0 +1,9 @@
+# local runtime data — never publish
+data/
+settings.json
+*.jsonl
+backups/
+
+# python
+__pycache__/
+*.pyc
