@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 import urllib.request
 
-PANEL_VERSION = "1.0.6"
+PANEL_VERSION = "1.0.7"
 PORT = int(os.environ.get("PANEL_PORT", "18088"))
 HOST_NAME = os.environ.get("PANEL_HOST_NAME", "本机")
 PRIORITY = [x for x in os.environ.get("PANEL_PINNED", "").split(",") if x]
@@ -424,7 +424,7 @@ def main():
         im = images.get(c["Image"], {})
         local = [rd.split("@", 1)[1] for rd in (im.get("RepoDigests") or [])
                  if "@" in rd]
-        entry = {"haveUpdate": None, "image": ref,
+        entry = {"haveUpdate": None, "image": ref, "cid": c["Id"][:12],
                  "local": [d[7:19] for d in local], "remote": None, "note": ""}
         per_container[name] = entry
         if not local:
@@ -496,17 +496,25 @@ def _selfcheck_save():
         pass
 _selfcheck_running = set()
 _selfcheck_lock = threading.Lock()
+_selfcheck_last_try = {}   # host -> ts of last probe start (force throttle)
 
-def get_selfcheck(host_id):
+def get_selfcheck(host_id, force=False):
     _selfcheck_load()
     now = time.time()
     cached = _selfcheck_cache.get(host_id)
-    if cached and now - cached[0] < 10800:
+    if cached and now - cached[0] < 10800 and not force:
         return cached[1]
     with _selfcheck_lock:
         if host_id in _selfcheck_running:
             return cached[1] if cached else {}
+        # Forced recheck (container recreated outside the panel) at most
+        # once a minute per host, so a failing registry is not hammered
+        # on every collect while the stale entry stays suppressed.
+        if force and cached and now - cached[0] < 10800 \
+                and now - _selfcheck_last_try.get(host_id, 0) < 60:
+            return cached[1]
         _selfcheck_running.add(host_id)
+        _selfcheck_last_try[host_id] = now
     def work():
         try:
             p = subprocess.run(["python3", "-"], input=SELFCHECK_PROBE,
@@ -521,7 +529,10 @@ def get_selfcheck(host_id):
                     if new is not None and new.get("haveUpdate") is None \
                             and old.get("haveUpdate") is not None \
                             and new.get("local") == old.get("local"):
-                        data[name] = old
+                        # keep verdict, but adopt current cid/image or the
+                        # entry would read as stale on every collect
+                        data[name] = dict(old, cid=new.get("cid"),
+                                          image=new.get("image", old.get("image")))
         except Exception:
             data = cached[1] if cached else {}
         _selfcheck_cache[host_id] = (time.time(), data)
@@ -689,7 +700,7 @@ def collect(host_id):
             # the daemon stat every container's writable layer (33s on a
             # 59-container HDD NAS) and blows the timeout. Size is unused.
             "ps": ["docker", "ps", "-a", "--format",
-                   '{"Names":{{json .Names}},"Image":{{json .Image}},'
+                   '{"Names":{{json .Names}},"ID":{{json .ID}},"Image":{{json .Image}},'
                    '"State":{{json .State}},"Status":{{json .Status}},'
                    '"Ports":{{json .Ports}}}'],
             "stats": ["docker", "stats", "--no-stream", "--format", "{{json .}}"],
@@ -728,10 +739,27 @@ def collect(host_id):
             for s in parse_json_lines(st_out):
                 stats[s.get("Name", "")] = s
         selfcheck = get_selfcheck(host_id)
+        rows = parse_json_lines(ps_out)
+        # A container recreated outside the panel (manual pull + compose
+        # up, panel self-upgrade) keeps the old cached verdict for up to
+        # 3h, so its update badge sticks after updating. The cache entry
+        # records the container id + image it was checked against; on
+        # mismatch (or a pre-fix entry without cid) drop the verdict to
+        # unknown at once and recheck in the background instead of
+        # waiting out the TTL. Recheck failure stays unknown, never a
+        # guessed update.
+        def _stale(c):
+            e = selfcheck.get(c.get("Names", ""))
+            if not e:
+                return False
+            return e.get("cid") != c.get("ID", "") or e.get("image") != c.get("Image", "")
+        if any(_stale(c) for c in rows):
+            get_selfcheck(host_id, force=True)
         containers = []
-        for c in parse_json_lines(ps_out):
+        for c in rows:
             name = c.get("Names", "")
             s = stats.get(name, {})
+            sc = {} if _stale(c) else (selfcheck.get(name) or {})
             containers.append({
                 "name": name, "image": c.get("Image", ""),
                 "state": c.get("State", ""), "status": c.get("Status", ""),
@@ -739,9 +767,9 @@ def collect(host_id):
                 "cpu": s.get("CPUPerc", ""), "mem": s.get("MemUsage", ""),
                 "memPerc": s.get("MemPerc", ""),
                 "icon": label_icons.get(name) or _icon_slug(name, c.get("Image", "")),
-                "haveUpdate": (selfcheck.get(name) or {}).get("haveUpdate") is True,
-                "selfUpdate": (selfcheck.get(name) or {}).get("haveUpdate"),
-                "selfNote": (selfcheck.get(name) or {}).get("note", ""),
+                "haveUpdate": sc.get("haveUpdate") is True,
+                "selfUpdate": sc.get("haveUpdate"),
+                "selfNote": sc.get("note", ""),
             })
         def sort_key(c):
             pri = PRIORITY.index(c["name"]) if c["name"] in PRIORITY else 99
@@ -2282,6 +2310,7 @@ function answerConfirm(v){closeModal();if(_confirmResolve){_confirmResolve(v);_c
 
 const PANEL_VERSION='__PANEL_VERSION__';
 const CHANGELOG=[
+ ['1.0.7','2026-12-26',['修复手动更新后「有更新」角标残留：容器在面板外重建（手动 pull + compose up、面板自己升级）后，更新检查缓存立即失效并后台复查，不再等 3 小时缓存过期才消角标。感谢群友反馈。']],
  ['1.0.6','2026-12-26',['安全修复：容器图标代理只允许位图（PNG/JPEG/WebP/GIF/ICO），拒绝 SVG 并按文件魔数校验，防止恶意 SVG 在面板源下执行脚本；图标响应增加 CSP sandbox 与 nosniff 头。感谢群友安全检查。']],
  ['1.0.5','2026-12-25',['新增容器图标：设置页可切换首字母 / 真实图标（默认首字母，轻量不加载图标；真实图标按容器 label 与镜像名匹配图标库，匹配不到回退首字母）。','新增更新日志：面板更新后首次进入弹出本次更新内容，设置页可随时查看。','去掉登录图形验证码，保留连续失败 5 次锁定 5 分钟；登录页手机端改为垂直居中。']],
  ['1.0.4','2026-12-25',['修复改密码可能无效：浏览器密码管理器不再把旧密码自动填充到新密码框；新密码与当前密码相同时阻止提交并提示。建议更新后在设置页重新修改一次密码并验证。']],
