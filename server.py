@@ -6,11 +6,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 import urllib.request
 
-PANEL_VERSION = "1.0.7"
+PANEL_VERSION = "1.0.8"
 PORT = int(os.environ.get("PANEL_PORT", "18088"))
 HOST_NAME = os.environ.get("PANEL_HOST_NAME", "本机")
 PRIORITY = [x for x in os.environ.get("PANEL_PINNED", "").split(",") if x]
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]*$")
+INSTANCE_ID = secrets.token_hex(6)  # changes every process start; frontend uses it to detect panel restart
 
 _cache = {"ts": 0, "data": None}
 _lock = threading.Lock()
@@ -97,9 +98,13 @@ def main():
     conn.close()
     if resp.status != 200 or err:
         print(json.dumps({"ok": False, "msg": "拉取镜像失败：" + (err or str(resp.status))})); return
+    if sys.argv[1] == "pull":
+        print(json.dumps({"ok": True, "msg": "pulled", "image": ref})); return
     # 2) build create body from inspect
     config = dict(old.get("Config") or {})
     config.pop("OnBuild", None)
+    if config.get("Hostname") == (old.get("Id") or "")[:12]:
+        config.pop("Hostname", None)  # default hostname = old container id
     config["Image"] = ref
     host_config = dict(old.get("HostConfig") or {})
     for k in ("ContainerIDFile", "MaskedPaths", "ReadonlyPaths"):
@@ -739,6 +744,7 @@ def collect(host_id):
             for s in parse_json_lines(st_out):
                 stats[s.get("Name", "")] = s
         selfcheck = get_selfcheck(host_id)
+        _self_name, _self_id = self_container()
         rows = parse_json_lines(ps_out)
         # A container recreated outside the panel (manual pull + compose
         # up, panel self-upgrade) keeps the old cached verdict for up to
@@ -762,6 +768,7 @@ def collect(host_id):
             sc = {} if _stale(c) else (selfcheck.get(name) or {})
             containers.append({
                 "name": name, "image": c.get("Image", ""),
+                "isSelf": bool(_self_id) and c.get("ID", "") == _self_id,
                 "state": c.get("State", ""), "status": c.get("Status", ""),
                 "ports": c.get("Ports", ""),
                 "cpu": s.get("CPUPerc", ""), "mem": s.get("MemUsage", ""),
@@ -812,6 +819,8 @@ def do_action(host, container, action):
         return False, "invalid request"
     if host != "local":
         return False, "unknown host"
+    if action == "stop" and container == self_container()[0]:
+        return False, "不能停止面板自身，停了就没法再启动了"
     cmd = ["docker", action, container]
     try:
         rc, out, err = run(cmd, timeout=60)
@@ -1095,6 +1104,288 @@ p.addEventListener('keydown',e=>{if(e.key==='Enter')login()});
 u.addEventListener('keydown',e=>{if(e.key==='Enter')p.focus()});
 </script></body></html>"""
 
+# --- Panel self-update -------------------------------------------------
+# Updating the panel container from inside itself cannot work in-process:
+# the updater stops its own container and nothing recreates it. Instead
+# the panel pulls the new image first (old panel untouched on failure),
+# then launches a short-lived helper container (same image, docker.sock
+# mounted) which stops/renames the old panel, recreates it with the
+# original inspect parameters, health-checks it, and rolls back on
+# failure. Only the panel's own container can take this path.
+_self_cache = {"ts": 0, "name": None, "id": ""}
+def self_container():
+    """(name, short_id) of the container this process runs in, or (None, '').
+    Host installs (systemd) have no own container -> (None, '')."""
+    now = time.time()
+    if now - _self_cache["ts"] < 300:
+        return _self_cache["name"], _self_cache["id"]
+    name, cid = None, ""
+    try:
+        in_docker = os.path.exists("/.dockerenv")
+        cand = ""
+        try:
+            for line in open("/proc/self/cgroup"):
+                m = re.search(r"([0-9a-f]{64})", line)
+                if m:
+                    cand = m.group(1)[:12]; in_docker = True; break
+        except Exception:
+            pass
+        if not cand:
+            import socket as _sock
+            hn = os.environ.get("HOSTNAME") or _sock.gethostname()
+            if re.fullmatch(r"[0-9a-f]{12}", hn or ""):
+                cand = hn
+        if in_docker and cand:
+            rc, out, _ = run(["docker", "inspect", cand, "--format",
+                              "{{.Id}}|{{.Name}}"], 15)
+            if rc == 0 and "|" in out:
+                full, nm = out.strip().split("|", 1)
+                if full.startswith(cand):
+                    name, cid = nm.lstrip("/"), cand
+        if in_docker and not name:
+            # Stale hostname (container recreated by an older panel that
+            # carried the old default hostname over): find ourselves by
+            # the data-dir bind mount source from mountinfo.
+            data_dst = os.path.dirname(SETTINGS_FILE) or "/data"
+            src = ""
+            try:
+                for line in open("/proc/self/mountinfo"):
+                    parts = line.split(" - ")
+                    if len(parts) == 2 and parts[0].split()[4] == data_dst:
+                        src = parts[0].split()[3]  # bind source (root field)
+                        break
+            except Exception:
+                pass
+            if src:
+                rc, out, _ = run(["sh", "-c",
+                                  "docker inspect $(docker ps -q) 2>/dev/null"], 30)
+                if rc == 0:
+                    for c in json.loads(out or "[]"):
+                        for m in c.get("Mounts") or []:
+                            if m.get("Destination") == data_dst and m.get("Source") == src:
+                                name = (c.get("Name") or "").lstrip("/")
+                                cid = (c.get("Id") or "")[:12]
+                                break
+                        if name:
+                            break
+    except Exception:
+        name, cid = None, ""
+    _self_cache.update(ts=now, name=name, id=cid)
+    return name, cid
+
+SELF_UPDATE_HELPER = r"""
+import http.client, json, os, socket, sys, time, urllib.parse, urllib.request
+
+name, ref, data_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+q = urllib.parse.quote(name, safe="")
+
+class UnixHTTP(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(120)
+        self.sock.connect("/var/run/docker.sock")
+
+def api(method, path, body=None, timeout=120):
+    conn = UnixHTTP("localhost", timeout=timeout)
+    data = json.dumps(body).encode() if body is not None else None
+    conn.request(method, path, body=data,
+                 headers={"Content-Type": "application/json"} if data else {})
+    resp = conn.getresponse(); raw = resp.read(); conn.close()
+    return resp.status, raw
+
+def api_json(method, path, body=None):
+    status, raw = api(method, path, body)
+    try:
+        return status, json.loads(raw or b"{}")
+    except Exception:
+        return status, {}
+
+def record(ok, msg):
+    # Leave a trace in the panel data dir: result file for the frontend
+    # plus an operation-record line the new panel will show.
+    if not data_dir:
+        return
+    try:
+        rec = {"ok": ok, "msg": msg, "ts": int(time.time()), "container": name}
+        tmp = os.path.join(data_dir, "self-update-result.json.tmp")
+        with open(tmp, "w") as f:
+            json.dump(rec, f, ensure_ascii=False)
+        os.replace(tmp, os.path.join(data_dir, "self-update-result.json"))
+        line = {"time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "action": "面板自更新", "target": name,
+                "ok": ok, "msg": "" if ok else msg[:200]}
+        with open(os.path.join(data_dir, "events.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(line, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+def main():
+    status, old = api_json("GET", f"/containers/{q}/json")
+    if status != 200:
+        record(False, "找不到面板容器"); return
+    config = dict(old.get("Config") or {})
+    config.pop("OnBuild", None)
+    if config.get("Hostname") == (old.get("Id") or "")[:12]:
+        config.pop("Hostname", None)  # default hostname = old container id
+    config["Image"] = ref
+    host_config = dict(old.get("HostConfig") or {})
+    for k in ("ContainerIDFile", "MaskedPaths", "ReadonlyPaths"):
+        host_config.pop(k, None)
+    body = dict(config); body["HostConfig"] = host_config
+    net_mode = host_config.get("NetworkMode") or ""
+    if not (net_mode in ("host", "none") or net_mode.startswith("container:")):
+        endpoints = {}; old_id = (old.get("Id") or "")[:12]
+        for net_name, ep in ((old.get("NetworkSettings") or {}).get("Networks") or {}).items():
+            aliases = [a for a in (ep.get("Aliases") or []) if a != old_id]
+            entry = {}
+            if aliases: entry["Aliases"] = aliases
+            ipam = ep.get("IPAMConfig") or {}
+            if ipam.get("IPv4Address") or ipam.get("IPv6Address"):
+                entry["IPAMConfig"] = {k: v for k, v in ipam.items() if v}
+            endpoints[net_name] = entry
+        if endpoints:
+            body["NetworkingConfig"] = {"EndpointsConfig": endpoints}
+    panel_port = 18088
+    for e in config.get("Env") or []:
+        if e.startswith("PANEL_PORT="):
+            try: panel_port = int(e.split("=", 1)[1])
+            except Exception: pass
+    bak = name + "-speedo-bak"
+    api("DELETE", f"/containers/{urllib.parse.quote(bak, safe='')}?force=1")
+    api("POST", f"/containers/{q}/stop?t=20", timeout=60)
+    status, _ = api("POST", f"/containers/{q}/rename?name=" + urllib.parse.quote(bak, safe=""))
+    if status not in (200, 204):
+        api("POST", f"/containers/{q}/start")
+        record(False, "重命名旧面板容器失败，已恢复旧版"); return
+    def rollback(msg):
+        api("DELETE", f"/containers/{q}?force=1")
+        api("POST", f"/containers/{urllib.parse.quote(bak, safe='')}/rename?name=" + q)
+        api("POST", f"/containers/{q}/start")
+        record(False, msg + "，已回滚旧版")
+    status, created = api_json("POST", f"/containers/create?name={q}", body)
+    if status not in (200, 201):
+        rollback("创建新面板容器失败：" + str(created.get("message") or status)[:160]); return
+    status, _ = api("POST", f"/containers/{q}/start")
+    if status not in (200, 204, 304):
+        rollback("启动新面板容器失败"); return
+    # Health: running + /health answers (container IP, or 127.0.0.1 when
+    # the panel uses host networking and this helper joined it too).
+    deadline = time.time() + 120
+    while time.time() < deadline:
+        time.sleep(2)
+        status, new = api_json("GET", f"/containers/{q}/json")
+        state = new.get("State") or {}
+        if (new.get("RestartCount") or 0) >= 2 or state.get("Status") == "restarting":
+            rollback("新面板启动后反复退出"); return
+        if not state.get("Running"):
+            if state.get("Status") == "exited":
+                rollback("新面板启动后退出（exit " + str(state.get("ExitCode")) + "）"); return
+            continue
+        ips = []
+        if net_mode == "host":
+            ips = ["127.0.0.1"]
+        else:
+            for ep in ((new.get("NetworkSettings") or {}).get("Networks") or {}).values():
+                if ep.get("IPAddress"): ips.append(ep["IPAddress"])
+        for ip in ips:
+            try:
+                with urllib.request.urlopen(f"http://{ip}:{panel_port}/health", timeout=3) as r:
+                    if r.status == 200:
+                        api("DELETE", f"/containers/{urllib.parse.quote(bak, safe='')}?force=1")
+                        record(True, "updated"); return
+            except Exception:
+                pass
+    rollback("新面板健康检查超时")
+
+try:
+    main()
+except Exception as e:
+    record(False, "自更新辅助容器异常：" + str(e)[:160])
+"""
+
+def _image_id(ref):
+    rc, out, _ = run(["docker", "image", "inspect", ref, "--format", "{{.Id}}"], 30)
+    return out.strip() if rc == 0 else ""
+
+def _run_probe_streaming(mode, container, key, cmd=None):
+    """Run OWN_UPDATE_PROBE, streaming progress into the update job.
+    Returns (ok, msg)."""
+    p = subprocess.Popen(cmd or ["python3", "-", mode, container],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, text=True)
+    p.stdin.write(OWN_UPDATE_PROBE); p.stdin.close()
+    ok, msg = False, ""
+    deadline = time.time() + 1200
+    for line in p.stdout:
+        if time.time() > deadline:
+            p.kill(); return False, "更新超时"
+        try:
+            d = json.loads(line)
+        except Exception:
+            continue
+        if d.get("progress"):
+            job = _update_jobs.get(key)
+            if job and job["state"] == "running":
+                job["progress"] = str(d["progress"])[:80]
+        elif "ok" in d:
+            ok, msg = bool(d.get("ok")), str(d.get("msg") or "")[:200]
+    p.wait()
+    return ok, msg
+
+def _self_update(container, key):
+    """Pull, then hand over to a helper container. Runs in a thread;
+    this process is expected to be stopped by the helper on success."""
+    job = _update_jobs[key]
+    try:
+        rc, out, _ = run(["docker", "inspect", container], 30)
+        if rc != 0:
+            raise RuntimeError("找不到面板容器")
+        old = json.loads(out)[0]
+        ref = (old.get("Config") or {}).get("Image") or ""
+        if not ref or ref.startswith("sha256:") or "@" in ref:
+            raise RuntimeError("面板镜像是本地构建或 digest 固定，无法自更新，请手动更新")
+        before = _image_id(ref)
+        ok, msg = _run_probe_streaming("pull", container, key)
+        if not ok:
+            job.update(state="failed", msg=msg or "拉取镜像失败", ts=time.time())
+            return
+        after = _image_id(ref)
+        if before and after and before == after:
+            job.update(state="done", msg="已是最新镜像", ts=time.time())
+            return
+        # Data dir source (for the helper to leave a result + event).
+        data_src, data_dst = "", os.path.dirname(SETTINGS_FILE) or "/data"
+        for m in old.get("Mounts") or []:
+            if m.get("Destination") == data_dst and m.get("Source"):
+                data_src = m["Source"]; break
+        net_mode = (old.get("HostConfig") or {}).get("NetworkMode") or ""
+        helper_name = "speedo-panel-updater-%d" % int(time.time())
+        cmd = ["docker", "run", "-d", "--rm", "--name", helper_name,
+               "-v", "/var/run/docker.sock:/var/run/docker.sock"]
+        if data_src:
+            cmd += ["-v", data_src + ":/panel-data"]
+        if net_mode == "host":
+            cmd += ["--network", "host"]
+        elif net_mode and net_mode not in ("bridge", "default", "none") \
+                and not net_mode.startswith("container:"):
+            cmd += ["--network", net_mode]
+        # Argument array only, no shell: container/ref never interpolated.
+        cmd += ["--entrypoint", "python3", after or ref, "-c",
+                SELF_UPDATE_HELPER, container, ref,
+                "/panel-data" if data_src else ""]
+        job["progress"] = "启动自更新辅助容器…"
+        rc, out, err = run(cmd, 60)
+        if rc != 0:
+            job.update(state="failed",
+                       msg="启动自更新辅助容器失败：" + (err or out).strip()[-160:],
+                       ts=time.time())
+            return
+        job.update(state="restarting", progress="面板重建中，稍后自动重连…",
+                   ts=time.time())
+    except Exception as e:
+        job.update(state="failed", msg=str(e)[-200:], ts=time.time())
+
+
 def do_update(host, container):
     if host not in ("local",):
         return False, "unknown host"
@@ -1104,18 +1395,23 @@ def do_update(host, container):
         return False, "该容器在禁更名单里，请手动处理"
     key = (host, container)
     job = _update_jobs.get(key)
-    if job and job["state"] == "running":
+    if job and job["state"] in ("running", "restarting"):
         return False, "该容器正在更新中"
-    _update_jobs[key] = {"state": "running", "msg": "", "ts": time.time()}
+    self_name, _ = self_container()
+    is_self = bool(self_name) and container == self_name
+    _update_jobs[key] = {"state": "running", "msg": "", "progress": "准备更新…",
+                         "ts": time.time(), "self": is_self}
+    if is_self:
+        threading.Thread(target=_self_update, args=(container, key),
+                         daemon=True).start()
+        return True, "self-update started"
     def work():
         try:
-            p = subprocess.run(["python3", "-", "update", container],
-                               input=OWN_UPDATE_PROBE, capture_output=True, text=True, timeout=900)
-            d = json.loads(p.stdout.strip().splitlines()[-1] if p.stdout.strip() else "{}")
-            ok, msg = bool(d.get("ok")), str(d.get("msg") or "")[:200]
+            ok, msg = _run_probe_streaming("update", container, key)
         except Exception as e:
             ok, msg = False, str(e)[-200:]
-        _update_jobs[key] = {"state": "done" if ok else "failed", "msg": msg, "ts": time.time()}
+        _update_jobs[key] = {"state": "done" if ok else "failed", "msg": msg,
+                             "ts": time.time()}
         with _lock: _cache["ts"] = 0
         if host in _selfcheck_cache:
             ts, data = _selfcheck_cache[host]
@@ -1124,6 +1420,7 @@ def do_update(host, container):
                 data[container] = dict(data[container], haveUpdate=False, note="")
             _selfcheck_cache[host] = (0, data)
             _selfcheck_save()
+        _img_cache["ts"] = 0
     threading.Thread(target=work, daemon=True).start()
     return True, "started"
 
@@ -1629,8 +1926,8 @@ async function load(force){
     else $('#app').innerHTML='<div class="err">读取失败：'+esc(e.message)+'，稍后点刷新重试</div>';
     return false}
 }
-async function loadImages(){
-  try{IMAGES=await (await fetch('/api/images')).json();if(PAGE==='images')render()}catch(e){}
+async function loadImages(force){
+  try{IMAGES=await (await fetch('/api/images'+(force?'?force=1':''))).json();if(PAGE==='images')render()}catch(e){}
 }
 async function loadOverview(){
   try{OVERVIEW=await (await fetch('/api/overview')).json();if(PAGE==='overview')render()}catch(e){}
@@ -1639,7 +1936,7 @@ $('#refreshBtn').onclick=async()=>{
   const btn=$('#refreshBtn');btn.disabled=true;btn.textContent='刷新中…';
   IMAGES=null;OVERVIEW=null;BACKUPS=null;
   const ok=await load(true);
-  if(PAGE==='images')await loadImages();
+  if(PAGE==='images')await loadImages(true);
   if(PAGE==='overview')await loadOverview();
   if(PAGE==='backup')await loadBackups();
   btn.disabled=false;btn.textContent='刷新';
@@ -1687,9 +1984,10 @@ function actionBtns(h,c){
   let b=`<button class="btn main" onclick="showLogs('${h.id}','${esc(c.name)}')">日志</button>`;
   if(c.haveUpdate&&!BLACKLIST.has(c.name))
     b+=`<button class="btn upd" ${UPDATING.has(h.id+':'+c.name)?'disabled':''} onclick="updateContainer('${h.id}','${esc(c.name)}',this)">${UPDATING.has(h.id+':'+c.name)?'更新中':'更新'}</button>`;
-  if(c.state==='running')
-    b+=`<button class="btn" onclick="act('${h.id}','${esc(c.name)}','restart')">重启</button>
-        <button class="btn" onclick="act('${h.id}','${esc(c.name)}','stop')">停止</button>`;
+  if(c.state==='running'){
+    b+=`<button class="btn" onclick="act('${h.id}','${esc(c.name)}','restart')">重启</button>`;
+    if(!c.isSelf)b+=`<button class="btn" onclick="act('${h.id}','${esc(c.name)}','stop')">停止</button>`;
+  }
   else b+=`<button class="btn" onclick="act('${h.id}','${esc(c.name)}','start')">启动</button>`;
   return b;
 }
@@ -1795,9 +2093,11 @@ async function batchAct(action){
   if(action==='update'){
     list=items.filter(([hid,name])=>{const h=DATA.hosts.find(x=>x.id===hid);
       const c=h&&h.containers.find(x=>x.name===name);
-      return c&&c.haveUpdate&&!BLACKLIST.has(name)});
+      return c&&c.haveUpdate&&!BLACKLIST.has(name)&&!c.isSelf});
     if(!list.length){toast('所选容器里没有可更新的（无更新或在禁更名单）');return}
   }
+  if(action==='stop')list=list.filter(([hid,name])=>!isSelfContainer(hid,name));
+  if(!list.length){toast('所选容器里没有可'+label+'的');return}
   if(!await askConfirm(`确定${label}这 ${list.length} 个容器？\n${list.map(x=>x[1]).join('、')}`))return;
   let ok=0,fail=[];
   for(const[hid,name]of list){
@@ -1889,7 +2189,7 @@ async function doCleanImages(host,kind){
       body:JSON.stringify({host,images:ids})});
     const d=await r.json();toast(d.msg||(d.ok?'清理完成':'清理失败'));
   }catch(e){toast('请求失败：'+e.message)}
-  IMAGES=null;loadImages();
+  IMAGES=null;loadImages(true);
 }
 async function deleteImage(host,id,name){
   if(!await askConfirm(`确定删除镜像 ${name}？\n删了需要时要重新拉取。`))return;
@@ -1898,7 +2198,7 @@ async function deleteImage(host,id,name){
       body:JSON.stringify({host,image:id})});
     const d=await r.json();toast(d.ok?'镜像已删除':'删除失败：'+d.msg);
   }catch(e){toast('请求失败：'+e.message)}
-  IMAGES=null;loadImages();
+  IMAGES=null;loadImages(true);
 }
 let BACKUPS=null;
 async function loadBackups(){try{BACKUPS=(await (await fetch('/api/backups')).json()).backups||[]}catch(e){BACKUPS=[]}
@@ -2188,14 +2488,64 @@ async function act(host,name,action){
   }catch(e){toast('请求失败：'+e.message)}
   closeModal();setTimeout(()=>load(true),1200);
 }
+function isSelfContainer(host,name){
+  const h=DATA&&DATA.hosts.find(x=>x.id===host);
+  const c=h&&h.containers.find(x=>x.name===name);
+  return !!(c&&c.isSelf);
+}
+async function selfUpdateFlow(host,name){
+  // Panel will disconnect while the helper recreates it. Poll /health
+  // (public) until a new process instance answers, then reload so the
+  // new version + changelog popup show. No error toasts while down.
+  let before=null;
+  try{before=await (await fetch('/health')).json()}catch(e){}
+  const ov=document.createElement('div');
+  ov.style.cssText='position:fixed;inset:0;z-index:80;background:rgba(8,12,20,.55);display:grid;place-items:center;padding:20px';
+  ov.innerHTML=`<div style="background:var(--card);color:var(--text);border:1px solid var(--border);border-radius:18px;padding:26px 28px;max-width:420px;width:100%;text-align:center;box-shadow:var(--shadow)">
+    <div style="font-size:17px;font-weight:700;margin-bottom:8px">面板更新中</div>
+    <div id="selfUpdMsg" style="color:var(--muted);font-size:14px;line-height:1.6">正在拉取新镜像，面板会短暂断开，完成后自动重连，请不要关闭页面。</div></div>`;
+  document.body.appendChild(ov);
+  const msg=t=>{const el=document.getElementById('selfUpdMsg');if(el)el.textContent=t};
+  const t0=Date.now();let sawDown=false;
+  const timer=setInterval(async()=>{
+    try{
+      const st=await (await fetch(`/api/update-status?host=${host}&container=${encodeURIComponent(name)}`)).json().catch(()=>null);
+      if(st&&st.state==='failed'){clearInterval(timer);ov.remove();toast('面板自更新失败：'+(st.msg||''));load(true);return}
+      if(st&&st.state==='done'){clearInterval(timer);ov.remove();toast('✓ '+(st.msg||'面板已是最新'));load(true);return}
+      if(st&&st.progress)msg(st.progress+' 面板会短暂断开，完成后自动重连，请不要关闭页面。');
+    }catch(e){sawDown=true;msg('面板重建中，正在等待重新连接…')}
+    try{
+      const h=await (await fetch('/health')).json();
+      if(h&&before&&h.instance&&h.instance!==before.instance){
+        clearInterval(timer);
+        let result=null;
+        try{result=await (await fetch('/api/self-update-status')).json()}catch(e){}
+        if(result&&result.ok===false&&result.ts*1000>t0-60000){
+          ov.remove();toast('面板自更新失败，已恢复旧版：'+(result.msg||''));
+          setTimeout(()=>location.reload(),1600);return;
+        }
+        msg('已重连到新版本 v'+h.version+'，正在刷新…');
+        setTimeout(()=>location.reload(),700);return;
+      }
+    }catch(e){sawDown=true;msg('面板重建中，正在等待重新连接…')}
+    if(Date.now()-t0>600000){
+      clearInterval(timer);ov.remove();
+      toast('面板更新时间较长，请稍后手动刷新确认');load(true);
+    }
+  },2000);
+}
 async function updateContainer(host,name,btn){
-  if(!await askConfirm(`确定更新 ${name}？\n会拉取新镜像并按原参数重建容器，期间服务会短暂中断。`))return;
+  const self=isSelfContainer(host,name);
+  if(!await askConfirm(self
+    ?`确定更新面板自身？\n会拉取新镜像并由临时辅助容器按原参数重建面板，期间面板短暂断开，完成后自动重连。账号和数据保留，失败自动回滚旧版。`
+    :`确定更新 ${name}？\n会拉取新镜像并按原参数重建容器，期间服务会短暂中断。`))return;
   btn.disabled=true;btn.textContent='更新中…';
   try{
     const r=await fetch('/api/update',{method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({host,container:name})});
     const d=await r.json();
     if(!d.ok){toast(`更新失败：${d.msg}`);btn.disabled=false;btn.textContent='更新';return}
+    if(self){closeModal();selfUpdateFlow(host,name);return}
     toast(`${name} 更新中，完成后会提示你`);
     UPDATING.set(host+':'+name,'…');closeModal();render();renderUpdBar();
     const t0=Date.now();
@@ -2240,10 +2590,14 @@ async function waitUpdated(host,name){
 }
 async function updateAll(hid){
   const queue=[];
+  let skippedSelf=false;
   for(const h of DATA.hosts)for(const c of h.containers)if(!hid||h.id===hid)
-    if(c.haveUpdate&&!BLACKLIST.has(c.name))queue.push([h.id,c.name]);
-  if(!queue.length){toast('没有可更新的容器');return}
-  if(!await askConfirm(`一键更新 ${queue.length} 个容器？\n${queue.map(q=>q[1]).join('、')}\n逐个进行，期间每个服务短暂中断。`))return;
+    if(c.haveUpdate&&!BLACKLIST.has(c.name)){
+      if(c.isSelf){skippedSelf=true;continue}
+      queue.push([h.id,c.name]);
+    }
+  if(!queue.length){toast(skippedSelf?'只有面板自身可更新，请单独点面板的更新':'没有可更新的容器');return}
+  if(!await askConfirm(`一键更新 ${queue.length} 个容器？\n${queue.map(q=>q[1]).join('、')}\n逐个进行，期间每个服务短暂中断。${skippedSelf?'\n面板自身不在一键更新内，请单独更新。':''}`))return;
   let done=0;
   for(const [host,name] of queue){
     toast(`更新中 ${done+1}/${queue.length}：${name}`);
@@ -2280,7 +2634,7 @@ async function pruneImages(host){
       body:JSON.stringify({host})});
     const d=await r.json();
     toast(d.ok?('清理完成：'+d.msg):('清理失败：'+d.msg));
-    IMAGES=null;loadImages();
+    IMAGES=null;loadImages(true);
   }catch(e){toast('请求失败：'+e.message)}
 }
 async function showLogs(host,name){
@@ -2310,6 +2664,7 @@ function answerConfirm(v){closeModal();if(_confirmResolve){_confirmResolve(v);_c
 
 const PANEL_VERSION='__PANEL_VERSION__';
 const CHANGELOG=[
+ ['1.0.8','2026-12-26',['新增面板自更新：在面板里点面板自身的「更新」即可升级，临时辅助容器接手重建，期间面板短暂断开后自动重连，失败自动回滚旧版。面板自身不参与一键更新和批量更新，需单独更新。','修复镜像页外部删除不反映：点刷新强制重新拉取镜像列表，终端里 docker rmi 删掉的镜像刷新后即消失；面板内删除镜像后列表即时更新。']],
  ['1.0.7','2026-12-26',['修复手动更新后「有更新」角标残留：容器在面板外重建（手动 pull + compose up、面板自己升级）后，更新检查缓存立即失效并后台复查，不再等 3 小时缓存过期才消角标。']],
  ['1.0.6','2026-12-26',['安全修复：容器图标代理只允许位图（PNG/JPEG/WebP/GIF/ICO），拒绝 SVG 并按文件魔数校验，防止恶意 SVG 在面板源下执行脚本；图标响应增加 CSP sandbox 与 nosniff 头。']],
  ['1.0.5','2026-12-25',['新增容器图标：设置页可切换首字母 / 真实图标（默认首字母，轻量不加载图标；真实图标按容器 label 与镜像名匹配图标库，匹配不到回退首字母）。','新增更新日志：面板更新后首次进入弹出本次更新内容，设置页可随时查看。','去掉登录图形验证码，保留连续失败 5 次锁定 5 分钟；登录页手机端改为垂直居中。']],
@@ -2633,9 +2988,13 @@ def exec_in_container(host, name, cmd):
     except Exception as e:
         return False, str(e)[-300:]
 
-def get_images():
+def get_images(force=False):
+    if force:
+        # Manual refresh must reflect external changes (docker rmi in a
+        # terminal) at once, not serve the stale-while-revalidate copy.
+        return _fetch_images()
     if _img_cache["data"]:
-        if time.time() - _img_cache["ts"] >= 60 and _img_refreshing.acquire(blocking=False):
+        if time.time() - _img_cache["ts"] >= 30 and _img_refreshing.acquire(blocking=False):
             def _bg():
                 try: _fetch_images()
                 finally: _img_refreshing.release()
@@ -2713,7 +3072,7 @@ def delete_image(host, image_id):
         return False, "bad image id"
     try:
         rc, out, err = _host_cmd(host, f"docker rmi {image_id}", 120)
-        _img_cache["ts"] = 0
+        _img_cache.update(ts=0, data=None)
         return rc == 0, (out.strip().splitlines() or ["done"])[-1] if rc == 0 else err.strip()[-200:]
     except Exception as e:
         return False, str(e)[-200:]
@@ -2729,7 +3088,7 @@ def delete_images(host, ids):
         rc, out, err = _host_cmd(host, f"docker rmi {i}", 120)
         if rc == 0: ok += 1
         else: fail.append(i[:12])
-    _img_cache["ts"] = 0
+    _img_cache.update(ts=0, data=None)
     return not fail, f"已删 {ok} 个" + (f"，失败 {len(fail)} 个" if fail else "")
 
 def prune_images(host):
@@ -2737,7 +3096,7 @@ def prune_images(host):
         return False, "unknown host"
     try:
         rc, out, err = _host_cmd(host, "docker image prune -f", 120)
-        _img_cache["ts"] = 0
+        _img_cache.update(ts=0, data=None)
         last = (out.strip().splitlines() or ["done"])[-1]
         return rc == 0, last if rc == 0 else (err.strip()[-200:] or last)
     except Exception as e:
@@ -3059,7 +3418,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path); q = parse_qs(u.query)
         if u.path == "/health":
-            return self.send_body('{"ok":true,"version":"' + PANEL_VERSION + '","build":"2026-12-14"}')
+            return self.send_body(json.dumps({"ok": True, "version": PANEL_VERSION, "build": "2026-12-14", "instance": INSTANCE_ID}))
         if u.path in ("/apple-touch-icon.png", "/apple-touch-icon-precomposed.png"):
             return self.send_body(base64.b64decode(APPLE_TOUCH_ICON), "image/png",
                                   headers={"Cache-Control": "public, max-age=86400"})
@@ -3106,7 +3465,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(json.dumps(container_detail(q.get("host", [""])[0],
                                                        q.get("container", [""])[0]), ensure_ascii=False))
         elif u.path == "/api/images":
-            self.send_body(json.dumps(get_images(), ensure_ascii=False))
+            self.send_body(json.dumps(get_images(force=q.get("force") == ["1"]), ensure_ascii=False))
+        elif u.path == "/api/self-update-status":
+            result = {}
+            try:
+                with open(os.path.join(os.path.dirname(SETTINGS_FILE) or ".",
+                                       "self-update-result.json")) as f:
+                    result = json.load(f)
+            except Exception:
+                pass
+            self.send_body(json.dumps(result, ensure_ascii=False))
         elif u.path == "/api/overview":
             self.send_body(json.dumps(get_overview(), ensure_ascii=False))
         elif u.path == "/api/backups":
