@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs, quote
 import urllib.request
 
-PANEL_VERSION = "1.0.8"
+PANEL_VERSION = "1.0.9"
 PORT = int(os.environ.get("PANEL_PORT", "18088"))
 HOST_NAME = os.environ.get("PANEL_HOST_NAME", "本机")
 PRIORITY = [x for x in os.environ.get("PANEL_PINNED", "").split(",") if x]
@@ -1424,6 +1424,82 @@ def do_update(host, container):
     threading.Thread(target=work, daemon=True).start()
     return True, "started"
 
+
+# --- One-click batch update: queue runs server-side so closing the
+# page / locking the phone cannot stop it halfway. ---
+BATCH_HOSTS = ("local",)
+_batch_job = {"state": "none", "total": 0, "done": 0, "current": None,
+              "results": [], "msg": "", "ts": 0}
+_batch_lock = threading.Lock()
+
+def do_update_all(items):
+    if not isinstance(items, list) or not items:
+        return False, "没有可更新的容器"
+    if len(items) > 50:
+        return False, "一次最多更新 50 个容器"
+    blacklist = get_settings()["updateBlacklist"]
+    self_name, _ = self_container()
+    queue, seen = [], set()
+    for it in items:
+        if not (isinstance(it, (list, tuple)) and len(it) == 2):
+            return False, "参数格式不对"
+        host, name = str(it[0]), str(it[1])
+        if host not in BATCH_HOSTS or not NAME_RE.match(name):
+            return False, f"无效的容器：{host} {name}"
+        if (host, name) in seen or name in blacklist:
+            continue
+        if self_name and name == self_name and host == BATCH_HOSTS[0]:
+            continue  # panel self-update is a separate flow
+        seen.add((host, name))
+        queue.append([host, name])
+    if not queue:
+        return False, "没有可更新的容器（已排除禁更和面板自身）"
+    with _batch_lock:
+        if _batch_job["state"] == "running":
+            return False, "一键更新正在进行中，请等它完成"
+        _batch_job.update(state="running", total=len(queue), done=0,
+                          current=None, results=[], msg="", ts=time.time())
+    def work():
+        for host, name in queue:
+            _batch_job["current"] = [host, name]
+            ok, msg = do_update(host, name)
+            log_event("/api/update", {"host": host, "container": name}, ok, msg)
+            if ok:
+                deadline = time.time() + 900
+                while time.time() < deadline:
+                    job = _update_jobs.get((host, name), {})
+                    if job.get("state") in ("done", "failed"):
+                        ok = job["state"] == "done"
+                        msg = job.get("msg", "")
+                        break
+                    time.sleep(2)
+                else:
+                    ok, msg = False, "更新超时未确认"
+            _batch_job["results"].append(
+                {"host": host, "container": name, "ok": ok, "msg": msg})
+            _batch_job["done"] += 1  # processed count; failures are skipped, queue continues
+        failed = [r for r in _batch_job["results"] if not r["ok"]]
+        ok_n = _batch_job["total"] - len(failed)
+        if failed:
+            detail = "；".join(f"{r['container']}：{r['msg']}" for r in failed)
+            _batch_job.update(
+                state="done" if ok_n else "failed", current=None,
+                msg=f"更新完成 {ok_n} 个，失败 {len(failed)} 个（{detail}）",
+                ts=time.time())
+        else:
+            _batch_job.update(state="done", current=None,
+                              msg=f"全部更新完成（{ok_n} 个）",
+                              ts=time.time())
+    threading.Thread(target=work, daemon=True).start()
+    return True, f"已开始后台更新 {len(queue)} 个容器"
+
+def update_all_status():
+    st = dict(_batch_job)
+    if st["state"] == "running" and st["current"]:
+        job = _update_jobs.get(tuple(st["current"]), {})
+        st["progress"] = job.get("progress", "")
+    return st
+
 def get_logs(host, container, tail=200):
     if not NAME_RE.match(container):
         return "invalid container"
@@ -1864,6 +1940,7 @@ async function loadSettings(){try{const d=await (await fetch('/api/settings')).j
 async function saveBlacklist(){try{await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({updateBlacklist:[...BLACKLIST]})})}catch(e){}}
 async function toggleBlacklist(name){if(BLACKLIST.has(name)){BLACKLIST.delete(name);toast(name+' 已允许更新')}else{BLACKLIST.add(name);toast(name+' 已禁止更新')}await saveBlacklist();closeModal();render()}
 const UPDATING=new Map();
+function updEligible(c){return c.haveUpdate&&c.state==='running'&&!BLACKLIST.has(c.name)&&!c.isSelf}
 const PINNED=[]; // release: overview shows top running containers
 const TITLES={overview:'概览',containers:'容器',images:'镜像',backup:'备份',resources:'资源',styles:'风格',about:'设置'};
 function gotoPage(p){
@@ -1956,7 +2033,7 @@ function sdCls(c){return c.haveUpdate?'upd':(c.state==='running'?'':'off')}
 function posterHTML(h,c){
   const ini=esc(c.name[0].toUpperCase());
   const usage=c.state==='running'&&c.cpu?esc(c.cpu):'';
-  return `<div class="poster" tabindex="0" role="button" aria-label="${esc(c.name)}，${c.haveUpdate?'有更新':(c.state==='running'?'运行中':'已停止')}" style="${grad(c.name)}" onclick="cardClick('${h.id}','${esc(c.name)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();cardClick('${h.id}','${esc(c.name)}')}">
+  return `<div class="poster" tabindex="0" role="button" aria-label="${esc(c.name)}，${c.haveUpdate?(c.state==='running'?'有更新':'有更新·已停止'):(c.state==='running'?'运行中':'已停止')}" style="${grad(c.name)}" onclick="cardClick('${h.id}','${esc(c.name)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();cardClick('${h.id}','${esc(c.name)}')}">
     <div class="wm">${ini}</div>${selBox(h,c)}<div class="ini">${ini}${iconImg(c)}</div><div class="sd ${sdCls(c)}"></div>
     <b>${esc(c.name)}</b>
     <div class="meta"><span class="pill${c.haveUpdate?' upd':''}">${c.haveUpdate?'有更新':(c.state==='running'?'运行中':'已停止')}</span>
@@ -1965,7 +2042,7 @@ function posterHTML(h,c){
 function rowHTML(h,c){
   return `<div class="crow" tabindex="0" role="button" aria-label="${esc(c.name)}" onclick="cardClick('${h.id}','${esc(c.name)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();cardClick('${h.id}','${esc(c.name)}')}">
     ${selBox(h,c)}<div class="cicon" style="${grad(c.name)}">${esc(c.name[0].toUpperCase())}${iconImg(c)}</div><div class="sdot ${sdCls(c)}"></div>
-    <div class="grow"><div class="nm">${esc(c.name)}${c.haveUpdate?(BLACKLIST.has(c.name)?'<span class="badge lock">有更新·禁更</span>':'<span class="badge">有更新</span>'):''}</div>
+    <div class="grow"><div class="nm">${esc(c.name)}${c.haveUpdate?(BLACKLIST.has(c.name)?'<span class="badge lock">有更新·禁更</span>':(c.state!=='running'?'<span class="badge lock">有更新·已停止</span>':'<span class="badge">有更新</span>')):''}</div>
     <div class="st">${esc(c.status)} · ${esc(c.image)}</div></div>
     <div class="st">${c.cpu?('CPU '+esc(c.cpu)):'—'}<br>${esc(c.mem||'—')}</div></div>`;
 }
@@ -1973,7 +2050,7 @@ function cardHTML(h,c){
   const pct=parseFloat(c.memPerc)||0;
   return `<div class="card"><div class="head" tabindex="0" role="button" aria-label="${esc(c.name)} 详情" style="cursor:pointer" onclick="cardClick('${h.id}','${esc(c.name)}')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();cardClick('${h.id}','${esc(c.name)}')}" title="查看详情">
     ${selBox(h,c)}<div class="avatar" style="${grad(c.name)}">${esc(c.name[0].toUpperCase())}${iconImg(c)}</div>
-    <div style="min-width:0"><div class="name" title="${esc(c.image)}">${esc(c.name)}${c.haveUpdate?(BLACKLIST.has(c.name)?'<span class="badge lock">有更新·禁更</span>':'<span class="badge">有更新</span>'):''}</div>
+    <div style="min-width:0"><div class="name" title="${esc(c.image)}">${esc(c.name)}${c.haveUpdate?(BLACKLIST.has(c.name)?'<span class="badge lock">有更新·禁更</span>':(c.state!=='running'?'<span class="badge lock">有更新·已停止</span>':'<span class="badge">有更新</span>')):''}</div>
     <div class="state ${c.state==='running'?'':'off'}">${esc(c.status)}</div></div></div>
     <div class="mrow2"><span>CPU</span><div class="bar${barLvl(parseFloat(c.cpu)||0)}"><i style="width:${Math.min(parseFloat(c.cpu)||0,100)}%"></i></div><span class="val">${esc(c.cpu||'—')}</span></div>
     <div class="mrow2"><span>内存</span><div class="bar${barLvl(pct)}"><i style="width:${Math.min(pct,100)}%"></i></div><span class="val">${esc(c.mem||'—')}</span></div>
@@ -1982,7 +2059,7 @@ function cardHTML(h,c){
 }
 function actionBtns(h,c){
   let b=`<button class="btn main" onclick="showLogs('${h.id}','${esc(c.name)}')">日志</button>`;
-  if(c.haveUpdate&&!BLACKLIST.has(c.name))
+  if(c.haveUpdate&&c.state==='running'&&!BLACKLIST.has(c.name))
     b+=`<button class="btn upd" ${UPDATING.has(h.id+':'+c.name)?'disabled':''} onclick="updateContainer('${h.id}','${esc(c.name)}',this)">${UPDATING.has(h.id+':'+c.name)?'更新中':'更新'}</button>`;
   if(c.state==='running'){
     b+=`<button class="btn" onclick="act('${h.id}','${esc(c.name)}','restart')">重启</button>`;
@@ -1998,7 +2075,7 @@ function hostSection(h,list){
   else if(STYLE==='classic')inner=`<div class="grid">${list.map(c=>cardHTML(h,c)).join('')}</div>`;
   else inner=`<div class="clist">${list.map(c=>rowHTML(h,c)).join('')}</div>`;
   return `<section class="host"><div class="host-head"><div class="dot ${h.error?'bad':''}"></div>
-    <h2>${esc(h.name)}</h2><span class="host-meta">${esc(h.desc)} · ${h.running}/${h.total} 运行中</span>${(()=>{const u=h.containers.filter(c=>c.haveUpdate&&!BLACKLIST.has(c.name)).length;return u?`<button class="expand-btn upd-btn" onclick="updateAll('${h.id}')">${ic('zap',13)} 一键更新 ${u} 个</button>`:''})()}${expandBtn(h.id)}</div>
+    <h2>${esc(h.name)}</h2><span class="host-meta">${esc(h.desc)} · ${h.running}/${h.total} 运行中</span>${(()=>{const u=h.containers.filter(updEligible).length;return u?`<button class="expand-btn upd-btn" onclick="updateAll('${h.id}')">${ic('zap',13)} 一键更新 ${u} 个</button>`:''})()}${expandBtn(h.id)}</div>
     ${h.error?`<div class="err">连接失败：${esc(h.error)}</div>`:inner}</section>`;
 }
 
@@ -2046,7 +2123,7 @@ function renderOverview(){
     html+='<div class="nodes">'+DATA.hosts.map(h=>{
       const p=h.total?Math.round(h.running/h.total*100):0;
       return `<div class="node"><div class="ring" style="--p:${p}%">${h.running}/${h.total}</div>
-      <div class="nl"><b>${esc(h.name)}</b> · ${esc(h.desc)}<br>${h.containers.filter(c=>c.haveUpdate&&!BLACKLIST.has(c.name)).length} 个有更新</div></div>`}).join('')+'</div>';
+      <div class="nl"><b>${esc(h.name)}</b> · ${esc(h.desc)}<br>${h.containers.filter(updEligible).length} 个有更新</div></div>`}).join('')+'</div>';
   }
   if(OVERVIEW){
     html+='<div class="health">'+OVERVIEW.hosts.map(metricCard).join('')+'</div>';
@@ -2063,7 +2140,7 @@ function renderOverview(){
        `<div class="clist">${pinned.map(([h,c])=>rowHTML(h,c)).join('')}</div>`)+'</section>';
   }
   const upd=[];
-  for(const h of DATA.hosts)for(const c of h.containers)if(c.haveUpdate&&!BLACKLIST.has(c.name))upd.push([h,c]);
+  for(const h of DATA.hosts)for(const c of h.containers)if(updEligible(c))upd.push([h,c]);
   const updAllowed=upd.filter(([h,c])=>!BLACKLIST.has(c.name));
   html+=`<section class="host"><div class="host-head"><h2>${ic('upcircle')} 待更新</h2>
     <span class="host-meta">${upd.length} 个</span>
@@ -2093,7 +2170,7 @@ async function batchAct(action){
   if(action==='update'){
     list=items.filter(([hid,name])=>{const h=DATA.hosts.find(x=>x.id===hid);
       const c=h&&h.containers.find(x=>x.name===name);
-      return c&&c.haveUpdate&&!BLACKLIST.has(name)&&!c.isSelf});
+      return c&&updEligible(c)});
     if(!list.length){toast('所选容器里没有可更新的（无更新或在禁更名单）');return}
   }
   if(action==='stop')list=list.filter(([hid,name])=>!isSelfContainer(hid,name));
@@ -2429,7 +2506,7 @@ function render(){
   if(!DATA)return;
   let totalRun=0,totalAll=0,totalUpd=0;
   for(const h of DATA.hosts){totalRun+=h.running;totalAll+=h.total;
-    totalUpd+=h.containers.filter(c=>c.haveUpdate&&!BLACKLIST.has(c.name)).length}
+    totalUpd+=h.containers.filter(updEligible).length}
   $('#stTotal').textContent=totalAll;$('#stRunning').textContent=totalRun;
   $('#stStopped').textContent=totalAll-totalRun;$('#stUpdate').textContent=totalUpd;
   document.body.classList.toggle('single-host',DATA.hosts.length===1);
@@ -2588,31 +2665,48 @@ async function waitUpdated(host,name){
   }
   return false;
 }
-async function updateAll(hid){
-  const queue=[];
-  let skippedSelf=false;
-  for(const h of DATA.hosts)for(const c of h.containers)if(!hid||h.id===hid)
-    if(c.haveUpdate&&!BLACKLIST.has(c.name)){
-      if(c.isSelf){skippedSelf=true;continue}
-      queue.push([h.id,c.name]);
+let BATCH_POLL=null;
+function pollBatch(sawRunning){
+  if(BATCH_POLL)return;
+  const tick=async()=>{
+    let st;try{st=await (await fetch('/api/update-all-status')).json()}catch(e){return}
+    if(st.state==='running'){
+      sawRunning=true;
+      const cur=st.current?st.current[1]:'';
+      UPDATING.set('batch:一键更新',`第 ${st.done+1}/${st.total} 个：${cur}${st.progress?' · '+st.progress:''}`);
+      renderUpdBar();return;
     }
-  if(!queue.length){toast(skippedSelf?'只有面板自身可更新，请单独点面板的更新':'没有可更新的容器');return}
-  if(!await askConfirm(`一键更新 ${queue.length} 个容器？\n${queue.map(q=>q[1]).join('、')}\n逐个进行，期间每个服务短暂中断。${skippedSelf?'\n面板自身不在一键更新内，请单独更新。':''}`))return;
-  let done=0;
-  for(const [host,name] of queue){
-    toast(`更新中 ${done+1}/${queue.length}：${name}`);
-    try{
-      const r=await fetch('/api/update',{method:'POST',headers:{'Content-Type':'application/json'},
-        body:JSON.stringify({host,container:name})});
-      const d=await r.json();
-      if(!d.ok){toast(`${name} 更新失败：${d.msg}，已停止后续更新`);render();return}
-    }catch(e){toast(`${name} 请求失败，已停止后续更新`);render();return}
-    UPDATING.set(host+':'+name,'…');render();renderUpdBar();
-    const ok=await waitUpdated(host,name);
-    UPDATING.delete(host+':'+name);done++;render();renderUpdBar();
-    if(!ok){toast(`${name} 超时未确认，已停止后续更新，请手动检查`);return}
+    clearInterval(BATCH_POLL);BATCH_POLL=null;
+    UPDATING.delete('batch:一键更新');renderUpdBar();
+    if(sawRunning&&(st.state==='done'||st.state==='failed')){
+      toast(st.state==='done'?`✓ ${st.msg}`:st.msg);
+      load(true);
+    }
+  };
+  BATCH_POLL=setInterval(tick,2000);tick();
+}
+async function updateAll(hid){
+  const queue=[];let skippedSelf=0,skippedStopped=0,skippedBlack=0;
+  for(const h of DATA.hosts)for(const c of h.containers)if(!hid||h.id===hid){
+    if(!c.haveUpdate)continue;
+    if(c.isSelf){skippedSelf++;continue}
+    if(BLACKLIST.has(c.name)){skippedBlack++;continue}
+    if(c.state!=='running'){skippedStopped++;continue}
+    queue.push([h.id,c.name]);
   }
-  toast(`✓ 全部更新完成（${done} 个）`);
+  if(!queue.length){toast(skippedSelf?'只有面板自身可更新，请单独点面板的更新':'没有可更新的运行中容器');return}
+  const notes=[skippedStopped?`已停止的 ${skippedStopped} 个不更新`:'',
+    skippedBlack?`禁更的 ${skippedBlack} 个不更新`:'',
+    skippedSelf?'面板自身不在一键更新内，请单独更新':''].filter(Boolean);
+  if(!await askConfirm(`一键更新 ${queue.length} 个容器？\n${queue.map(q=>q[1]).join('、')}\n后台逐个进行，关页面也不会中断，期间每个服务短暂中断。${notes.length?'\n'+notes.join('；')+'。':''}`))return;
+  try{
+    const r=await fetch('/api/update-all',{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({items:queue})});
+    const d=await r.json();
+    if(!d.ok){toast(d.msg||'启动一键更新失败');return}
+    toast(`已开始后台更新 ${queue.length} 个，关页面也会继续`);
+    pollBatch(true);
+  }catch(e){toast('请求失败：'+e.message)}
 }
 async function logout(){await fetch('/api/logout',{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});location.reload()}
 async function changeAccount(){
@@ -2664,6 +2758,7 @@ function answerConfirm(v){closeModal();if(_confirmResolve){_confirmResolve(v);_c
 
 const PANEL_VERSION='__PANEL_VERSION__';
 const CHANGELOG=[
+ ['1.0.9','2026-12-29',['一键更新队列改为后台运行：点一次后在服务器后台逐个更新，关闭页面、锁屏或切走 App 不会中断；重新打开页面自动恢复进度显示。','一键更新中某个容器更新失败时跳过并继续更新其余容器，结束汇总成功与失败个数及失败原因，不再一个失败拖住全部。','已停止容器不再计入一键更新数量和队列，角标显示「有更新·已停止」，也不提供单独更新按钮，避免回滚等停止容器被误更新启动。']],
  ['1.0.8','2026-12-26',['新增面板自更新：在面板里点面板自身的「更新」即可升级，临时辅助容器接手重建，期间面板短暂断开后自动重连，失败自动回滚旧版。面板自身不参与一键更新和批量更新，需单独更新。','修复镜像页外部删除不反映：点刷新强制重新拉取镜像列表，终端里 docker rmi 删掉的镜像刷新后即消失；面板内删除镜像后列表即时更新。']],
  ['1.0.7','2026-12-26',['修复手动更新后「有更新」角标残留：容器在面板外重建（手动 pull + compose up、面板自己升级）后，更新检查缓存立即失效并后台复查，不再等 3 小时缓存过期才消角标。']],
  ['1.0.6','2026-12-26',['安全修复：容器图标代理只允许位图（PNG/JPEG/WebP/GIF/ICO），拒绝 SVG 并按文件魔数校验，防止恶意 SVG 在面板源下执行脚本；图标响应增加 CSP sandbox 与 nosniff 头。']],
@@ -2714,7 +2809,7 @@ function checkWhatsNew(){
 
 function closeModal(){$('#modal').classList.remove('open');const mt=$('#modalTitle');mt.style.fontWeight='';mt.style.fontSize=''}
 $('#modal').onclick=e=>{if(e.target.id==='modal')closeModal()};
-gotoPage(location.hash.slice(1)||'overview');load();loadOverview();loadSettings();checkWhatsNew();
+gotoPage(location.hash.slice(1)||'overview');load();loadOverview();loadSettings();checkWhatsNew();pollBatch(false);
 setInterval(()=>{if(!document.hidden&&!$('#modal').classList.contains('open'))load()},20000);
 setInterval(()=>{if(!document.hidden&&PAGE==='overview'&&!$('#modal').classList.contains('open'))loadOverview()},5000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&PAGE==='overview')loadOverview()});
@@ -3214,7 +3309,7 @@ def get_backup(host):
 BACKUP_DIR = os.path.join(os.path.dirname(SETTINGS_FILE) or ".", "backups")
 EVENTS_FILE = os.path.join(os.path.dirname(SETTINGS_FILE) or ".", "events.jsonl")
 _EVENT_LABELS = {
-    "/api/action": "容器操作", "/api/update": "更新容器", "/api/prune-images": "清理无用镜像",
+    "/api/action": "容器操作", "/api/update": "更新容器", "/api/update-all": "一键更新", "/api/prune-images": "清理无用镜像",
     "/api/delete-image": "删除镜像", "/api/delete-images": "批量删除镜像",
     "/api/delete-volume": "删除卷", "/api/delete-network": "删除网络",
     "/api/prune-volumes": "清理无主匿名卷", "/api/exec": "容器终端",
@@ -3450,6 +3545,8 @@ class Handler(BaseHTTPRequestHandler):
         elif u.path == "/api/update-status":
             job = _update_jobs.get((q.get("host", ["local"])[0], q.get("container", [""])[0]))
             self.send_body(json.dumps(job or {"state": "none"}, ensure_ascii=False))
+        elif u.path == "/api/update-all-status":
+            self.send_body(json.dumps(update_all_status(), ensure_ascii=False))
         elif u.path == "/api/settings":
             self.send_body(json.dumps(get_settings(), ensure_ascii=False))
         elif u.path == "/api/image-detail":
@@ -3502,7 +3599,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body('{"error":"not found"}', code=404)
     def do_POST(self):
         path = urlparse(self.path).path
-        if path not in ("/api/action", "/api/update", "/api/prune-images", "/api/delete-image", "/api/delete-images", "/api/settings",
+        if path not in ("/api/action", "/api/update", "/api/update-all", "/api/prune-images", "/api/delete-image", "/api/delete-images", "/api/settings",
                         "/api/login", "/api/logout", "/api/account", "/api/backup-create",
                         "/api/backup-delete", "/api/backup-restore", "/api/delete-volume", "/api/exec", "/api/prune-volumes", "/api/delete-network"):
             return self.send_body('{"error":"not found"}', code=404)
@@ -3577,6 +3674,8 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = exec_in_container(d.get("host", ""), d.get("container", ""), d.get("cmd", ""))
             elif path == "/api/update":
                 ok, msg = do_update(d.get("host", ""), d.get("container", ""))
+            elif path == "/api/update-all":
+                ok, msg = do_update_all(d.get("items"))
             else:
                 ok, msg = do_action(d.get("host", ""), d.get("container", ""), d.get("action", ""))
             log_event(path, d, ok, msg)
